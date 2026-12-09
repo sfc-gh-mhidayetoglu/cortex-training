@@ -338,11 +338,39 @@ its sampling sub-job is used), and logs a table of every sub-job's GPUs with
 the total. The merged job is written to
 `configs/<student>-<context>-<hardware>-<mode>-student-with-teachers.json`.
 
-`same_job` is untested on real Cortex jobs. In particular, it assumes a job
-can start its sampling sub-jobs from different models and checkpoints (the
-student's base model next to teachers with their own `external_stage_path`),
-and that weight syncs and their cache resets touch only the target sub-job.
-Check both on a small run before relying on it.
+On QA6, a job started sampling sub-jobs of different models (a Qwen3.5-4B
+student next to Qwen3.8-27B teachers), and weight syncs to `sampling:0` left
+every teacher's log-probs bit-identical. Sub-jobs started from
+`external_stage_path` weights have not been tried in this layout.
+
+### A Qwen3.6-35B-A3B student
+
+`multi_teacher/qwen3.6-35b-a3b-student.json` is a full-weights
+Qwen3.6-35B-A3B student: the catalog's training file (8 GPUs, `sp_size` 4,
+`ep_size` 8) with a 16,384-token window, a 2e-6 learning rate, and the fused
+cross-entropy head turned off, plus a one-GPU sampler (tensor parallelism 1).
+`multi_teacher/teachers-qwen3.6-35b-a3b.json` adds three one-GPU
+Qwen3.6-35B-A3B teachers, so with `teacher_layout=same_job` the run is one
+12-GPU job:
+
+```bash
+python -m recipes.distillation.multi_teacher.train teacher_layout=same_job judge=None \
+  job_config=multi_teacher/qwen3.6-35b-a3b-student.json \
+  teachers=multi_teacher/teachers-qwen3.6-35b-a3b.json \
+  group_size=1 reward_coef=0 teacher_clip=5 teacher_clip_negative=5 \
+  lr_schedule=constant warmup_steps=0 peak_lr=2e-6 \
+  questions_per_step=32 max_turns=8 turn_max_tokens=1024 max_steps=20 eval_every=1000 n_eval=24
+```
+
+The file is used as is, so `overrides.json` and `student_max_seq_len=` do not
+apply. With `ep_size` above 1 the service trains the model through PrimeRL,
+whose default fused (`liger`) cross-entropy head returns only a loss and no
+per-token log-probs; the `grpo` loss needs them, so the file sets
+`model_options.lm_head.cross_entropy` to `false`, and the example rejects an
+expert-parallel student that does not. These teachers are the student's own
+base model, so the teacher term stays near zero; give each entry the
+`checkpoint_id` and `source_job_id` of a domain-trained checkpoint to distil
+real expertise.
 
 ## Checkpoint and Evaluation
 

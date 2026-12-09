@@ -1,0 +1,8 @@
+{
+  "_comment": "Three Qwen3.6-35B-A3B teachers, one per wiki-search slice, each one sampling GPU (tensor parallelism 1) with teacher_max_seq_len= (default 20480). Use with job_config=multi_teacher/qwen3.6-35b-a3b-student.json; see README.md, \"A Qwen3.6-35B-A3B student\". Add checkpoint_id and source_job_id to an entry to start that teacher from a weights-only checkpoint, e.g. a domain RL run of the same base model.",
+  "teachers": [
+    {"domain": "wiki-a", "teacher": "Qwen/Qwen3.6-35B-A3B", "gpus": 1},
+    {"domain": "wiki-b", "teacher": "Qwen/Qwen3.6-35B-A3B", "gpus": 1},
+    {"domain": "wiki-c", "teacher": "Qwen/Qwen3.6-35B-A3B", "gpus": 1}
+  ]
+}

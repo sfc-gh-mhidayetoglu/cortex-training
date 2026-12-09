@@ -311,6 +311,28 @@ def test_the_same_job_record_is_named_after_the_student_files_model(tmp_path, mo
     assert "big-moe-standard-h200-full-student-with-teachers.json" in {p.name for p in paths}
 
 
+def test_the_qwen3_6_35b_student_files_pass_the_student_checks():
+    config = _SameJobConfig(
+        job_config="multi_teacher/qwen3.6-35b-a3b-student.json",
+        teachers="multi_teacher/teachers-qwen3.6-35b-a3b.json",
+        teacher_max_seq_len=20480,
+    )
+    submitted = runner.layout_bodies(config, runner.job_bodies(config))
+
+    training = _sub(submitted["student"], "training")["training_config"]
+    assert runner.per_token_logprob_errors(training) == []
+    assert runner.parallelism_errors(training) == []
+    rows = runner.gpu_table(submitted)
+    assert [(r["sub_job"], r["n_gpus"]) for r in rows if r["job"] == "student"] == [
+        ("training:0", 8),
+        ("sampling:0", 1),
+        ("sampling:1", 1),
+        ("sampling:2", 1),
+        ("sampling:3", 1),
+    ]
+    assert {r["model"] for r in rows if r["job"] == "student"} == {"Qwen/Qwen3.6-35B-A3B"}
+
+
 # --- end to end with a fake client ----------------------------------------------------
 
 
