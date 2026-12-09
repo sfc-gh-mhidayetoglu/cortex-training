@@ -169,6 +169,24 @@ def test_same_job_body_holds_the_student_then_each_teacher_in_order(tmp_path):
     assert len(bodies["student"]["sub_job_configs"]) == 2
 
 
+def test_same_job_teachers_start_from_their_own_checkpoints():
+    teachers = [
+        {"domain": "a", "checkpoint_id": "cp_a", "source_job_id": "trainer-a"},
+        {"domain": "b", "checkpoint_id": "cp_b", "source_job_id": "trainer-b"},
+    ]
+    config = _SameJobConfig(teachers=teachers)
+
+    student = runner.layout_bodies(config, runner.job_bodies(config))["student"]
+
+    s0, a, b = (_sub(student, "sampling", i) for i in range(3))
+    assert "source_checkpoint_info" not in s0
+    assert "source_checkpoint_info" not in _sub(student, "training")
+    assert a["source_checkpoint_info"] == {"checkpoint_id": "cp_a", "source_job_id": "trainer-a"}
+    assert b["source_checkpoint_info"] == {"checkpoint_id": "cp_b", "source_job_id": "trainer-b"}
+    rows = runner.gpu_table({"student": student})
+    assert [r["source"] for r in rows] == ["base", "base", "checkpoint cp_a", "checkpoint cp_b"]
+
+
 def test_the_separate_layout_submits_the_bodies_unchanged():
     config = _MultiConfig()
     bodies = runner.job_bodies(config)

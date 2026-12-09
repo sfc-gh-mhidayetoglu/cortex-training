@@ -62,8 +62,10 @@ class TeacherSpec:
     The job comes from ``job_config`` (a create-job JSON file used as is) or
     from the catalog model ``teacher``; with neither, the run's ``teacher=``.
     ``job_id`` attaches to a running job the body describes instead of creating
-    one. ``external_stage_path`` starts the teacher from weights on a stage
-    (``source_checkpoint_info``); ``tokenizer`` then names a local directory or
+    one. ``external_stage_path`` starts the teacher from weights on a stage, and
+    ``checkpoint_id`` from a weights-only checkpoint saved by Cortex Training in
+    job ``source_job_id`` (both become the sampling sub-job's
+    ``source_checkpoint_info``); ``tokenizer`` then names a local directory or
     hub id holding those weights' tokenizer, for the shared-tokenizer check.
     ``context``, ``max_seq_len`` and ``gpus`` size a catalog teacher and default
     to the run's ``teacher_context=``, ``teacher_max_seq_len=`` and
@@ -76,6 +78,8 @@ class TeacherSpec:
     job_id: str | None = None
     job_config: str | None = None
     external_stage_path: str | None = None
+    checkpoint_id: str | None = None
+    source_job_id: str | None = None
     tokenizer: str | None = None
     context: str | None = None
     max_seq_len: int | None = None
@@ -86,6 +90,18 @@ class TeacherSpec:
     def role(self) -> str:
         """The job's name in the runner's job set."""
         return f"teacher/{self.domain}"
+
+    @property
+    def source_checkpoint_info(self) -> dict[str, str] | None:
+        """The weights the teacher's sampling sub-job starts from, or None for the model's own."""
+        if self.external_stage_path is not None:
+            return {"external_stage_path": self.external_stage_path}
+        if self.checkpoint_id is not None:
+            info = {"checkpoint_id": self.checkpoint_id}
+            if self.source_job_id is not None:
+                info["source_job_id"] = self.source_job_id
+            return info
+        return None
 
 
 _SPEC_FIELDS = {f.name for f in dataclasses.fields(TeacherSpec)}
@@ -163,6 +179,14 @@ def validate_teacher_specs(specs: Sequence[TeacherSpec]) -> None:
                 f"{where}: external_stage_path must be a fully qualified stage path starting with '@', "
                 f"got {spec.external_stage_path!r}"
             )
+        for name in ("checkpoint_id", "source_job_id"):
+            value = getattr(spec, name)
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError(f"{where}: {name} must be a non-empty string or null, got {value!r}")
+        if spec.external_stage_path is not None and (spec.checkpoint_id or spec.source_job_id):
+            raise ValueError(f"{where}: set external_stage_path or checkpoint_id/source_job_id, not both")
+        if spec.source_job_id is not None and spec.checkpoint_id is None:
+            raise ValueError(f"{where}: source_job_id names the job that saved checkpoint_id; set checkpoint_id too")
         for name in ("max_seq_len", "gpus"):
             value = getattr(spec, name)
             if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):

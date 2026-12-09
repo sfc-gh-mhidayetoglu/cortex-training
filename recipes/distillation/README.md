@@ -221,6 +221,8 @@ per domain:
   "teachers": [
     {"domain": "swe", "teacher": "Qwen/Qwen3.6-35B-A3B", "gpus": 4,
      "external_stage_path": "@MY_DB.MY_SCHEMA.MODEL_IMPORT/swe-teacher"},
+    {"domain": "math", "teacher": "Qwen/Qwen3.6-35B-A3B", "gpus": 1,
+     "checkpoint_id": "cp_...", "source_job_id": "MATH_RL_JOB_ID"},
     {"domain": "sql", "job_id": "TEACHER_JOB_ID"},
     {"domain": "docs", "job_config": "docs-teacher.json", "weight": 0.5}
   ]
@@ -233,7 +235,12 @@ model, defaulting to `teacher=`), `job_config` (a job file used as is), or
 running). `external_stage_path` starts the teacher from your own weights on a
 stage (see [Start a Job From Your Own Weights](../../docs/guides/training/external-weights.md));
 set `tokenizer` to a local copy of those weights' tokenizer files if it differs
-from the base model's. `context`, `max_seq_len` and `gpus` size a catalog
+from the base model's. `checkpoint_id` starts the teacher from a weights-only
+checkpoint saved by Cortex Training, for example an RL run of the student's
+base model; `source_job_id` names the job that saved it (the job need not still
+be running). Both become the teacher sampling sub-job's `source_checkpoint_info`,
+in either teacher layout, and cannot be combined with `external_stage_path` or
+with a `job_config` file that sets its own. `context`, `max_seq_len` and `gpus` size a catalog
 teacher and default to `teacher_context=`, `teacher_max_seq_len=` and
 `teacher_gpus=`. `weight` is the domain's share of each step's questions; set
 it on every teacher or none. Without weights, domains are sampled in
@@ -303,7 +310,7 @@ Each line of `train_episodes.jsonl` and `eval_episodes.jsonl` also records its
   (`sampling:0`), then one sampling sub-job per teacher in `teachers=` order
   (`sampling:1`, `sampling:2`, ...). Each teacher sub-job is built as in the
   separate layout, from its catalog model, its `job_config` file's sampling
-  sub-job, or its `external_stage_path`, and keeps its own GPUs, window and
+  sub-job, or its `external_stage_path` or `checkpoint_id`, and keeps its own GPUs, window and
   tensor parallelism.
 
 ```bash

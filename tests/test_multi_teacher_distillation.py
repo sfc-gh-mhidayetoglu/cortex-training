@@ -139,6 +139,13 @@ def test_teacher_specs_load_from_a_file_inline_json_and_a_list(tmp_path):
         ([{"domain": "test"}], "reserved"),
         ([{"domain": "a", "teacher": "org/T", "job_config": "t.json"}], "not both"),
         ([{"domain": "a", "external_stage_path": "DB.SCHEMA.STAGE/x"}], "starting with '@'"),
+        (
+            [{"domain": "a", "external_stage_path": "@DB.SCHEMA.STAGE/x", "checkpoint_id": "cp_1"}],
+            "external_stage_path or checkpoint_id/source_job_id, not both",
+        ),
+        ([{"domain": "a", "source_job_id": "job-1"}], "set checkpoint_id too"),
+        ([{"domain": "a", "checkpoint_id": ""}], "checkpoint_id must be a non-empty string"),
+        ([{"domain": "a", "checkpoint_id": 7}], "checkpoint_id must be a non-empty string"),
         ([{"domain": "a", "gpus": 0}], "gpus must be a positive integer"),
         ([{"domain": "a", "weight": 1.0}, {"domain": "b"}], "every teacher or on none"),
         ([{"domain": "a", "weight": -1.0}], "finite positive"),
@@ -361,6 +368,32 @@ def test_job_bodies_build_one_teacher_job_per_domain(tmp_path):
     assert c["source_checkpoint_info"] == {"external_stage_path": "@DB.SCHEMA.MODEL_IMPORT/teacher-c"}
     assert "source_checkpoint_info" not in a
     assert "teacher" not in bodies
+
+
+def test_a_checkpoint_teacher_starts_its_sampler_from_the_checkpoint(tmp_path):
+    teachers = [
+        {"domain": "a", "checkpoint_id": "cp_a", "source_job_id": "trainer-a", "gpus": 1},
+        {"domain": "b", "job_config": str(_sampler_file(tmp_path, "b", "org/T")), "checkpoint_id": "cp_b"},
+        {"domain": "c"},
+    ]
+    bodies = runner.job_bodies(_MultiConfig(teachers=teachers))
+
+    a, b, c = (_sub(bodies[f"teacher/{d}"], "sampling") for d in "abc")
+    assert a["source_checkpoint_info"] == {"checkpoint_id": "cp_a", "source_job_id": "trainer-a"}
+    assert a["model_name"] == "Qwen/Qwen3.8-27B" and a["inference_config"]["n_gpus"] == 1
+    # Without source_job_id the server looks for the checkpoint in the teacher's own job.
+    assert b["source_checkpoint_info"] == {"checkpoint_id": "cp_b"}
+    assert b["model_name"] == "org/T"
+    assert "source_checkpoint_info" not in c
+    assert "source_checkpoint_info" not in _sub(bodies["student"], "sampling")
+
+
+def test_a_checkpoint_conflicting_with_the_teacher_file_is_rejected(tmp_path):
+    path = _sampler_file(tmp_path, "b", "org/T", source_checkpoint_info={"external_stage_path": "@DB.SCHEMA.STAGE/x"})
+    teachers = [{"domain": "b", "job_config": str(path), "checkpoint_id": "cp", "source_job_id": "j"}]
+
+    with pytest.raises(ValueError, match="drop the entry's checkpoint_id and source_job_id"):
+        runner.job_bodies(_MultiConfig(teachers=teachers))
 
 
 def test_a_stage_path_conflicting_with_the_teacher_file_is_rejected(tmp_path):

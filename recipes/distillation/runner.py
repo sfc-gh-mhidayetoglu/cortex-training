@@ -371,14 +371,15 @@ def _spec_teacher_body(config: Config, spec: TeacherSpec) -> dict:
             ),
         )
     _check_sampler_body(body, f"{spec.domain!r} teacher", spec.job_config or "built from the catalog")
-    if spec.external_stage_path is not None:
+    source = spec.source_checkpoint_info
+    if source is not None:
         sampling = _sub_job(body, "sampling")
         if sampling.get("source_checkpoint_info"):
             raise ValueError(
                 f"the {spec.domain!r} teacher's job already sets source_checkpoint_info; "
-                "drop external_stage_path or the file's source_checkpoint_info"
+                f"drop the entry's {' and '.join(source)} or the file's source_checkpoint_info"
             )
-        sampling["source_checkpoint_info"] = {"external_stage_path": spec.external_stage_path}
+        sampling["source_checkpoint_info"] = source
     return body
 
 
@@ -544,7 +545,8 @@ def gpu_table(bodies: dict[str, dict]) -> list[dict[str, Any]]:
                     "model": sub.get("model_name"),
                     "n_gpus": int(settings.get("n_gpus") or 0),
                     "max_seq_len": settings.get("max_seq_len"),
-                    "source": source.get("external_stage_path") or ("checkpoint" if source else "base"),
+                    "source": source.get("external_stage_path")
+                    or (f"checkpoint {source.get('checkpoint_id')}" if source else "base"),
                     "hardware": _hardware(body),
                 }
             )
