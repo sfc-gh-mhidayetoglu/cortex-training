@@ -38,9 +38,9 @@ class Config:
     # teacher's job comes from its own entry; teacher=, teacher_context=,
     # teacher_max_seq_len= and teacher_gpus= are the defaults for entries that omit them.
     teachers: str = DEFAULT_TEACHERS
-    # "separate": one sampling-only job per teacher. "same_job": every teacher is a
-    # sampling sub-job of the student's job, after the student's own sampler.
-    teacher_layout: str = "separate"
+    # "same_job": every teacher is a sampling sub-job of the student's job, after the
+    # student's own sampler. "separate": one sampling-only job per teacher.
+    teacher_layout: str = "same_job"
     student: str = DEFAULT_DISTILLATION_STUDENT
     teacher: str = DEFAULT_DISTILLATION_TEACHER
     # The model that grades final answers; None lets the first teacher's job judge.

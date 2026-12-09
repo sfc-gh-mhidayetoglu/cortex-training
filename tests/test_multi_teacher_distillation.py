@@ -37,6 +37,9 @@ class _MultiConfig(_Config):
     teachers: object = field(default_factory=lambda: list(TEACHERS))
     peak_lr: float | None = None
     questions_per_step: int = 4
+    # The entrypoint defaults to same_job (see test_teacher_layouts.py); these tests
+    # cover the routing with one job per teacher.
+    teacher_layout: str = "separate"
 
 
 class _DomainTask(_Task):

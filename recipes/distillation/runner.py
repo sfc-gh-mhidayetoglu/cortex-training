@@ -144,7 +144,8 @@ class Config(Protocol):
     # teachers (a teachers file, inline JSON, or a list; see domains.TeacherSpec),
     # peak_lr (replaces the student body's optimizer lr as the schedule's peak), and
     # teacher_layout ("separate": one job per teacher; "same_job": every teacher is a
-    # sampling sub-job of the student's job).
+    # sampling sub-job of the student's job). A config without teacher_layout runs
+    # "separate"; the multi-teacher entrypoint defaults to "same_job".
     teachers: Any = None
     peak_lr: float | None = None
     teacher_layout: str = "separate"

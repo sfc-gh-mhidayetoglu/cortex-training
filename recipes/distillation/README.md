@@ -232,7 +232,7 @@ per domain:
 Each entry takes `domain` plus one way to get the job: `teacher` (a catalog
 model, defaulting to `teacher=`), `job_config` (a job file used as is), or
 `job_id` (attach to a running job that the entry describes; it is left
-running). `external_stage_path` starts the teacher from your own weights on a
+running; `teacher_layout=separate` only). `external_stage_path` starts the teacher from your own weights on a
 stage (see [Start a Job From Your Own Weights](../../docs/guides/training/external-weights.md));
 set `tokenizer` to a local copy of those weights' tokenizer files if it differs
 from the base model's. `checkpoint_id` starts the teacher from a weights-only
@@ -261,10 +261,12 @@ per entry instead of `teacher_job_id=` and `teacher_job_config=`. With
 
 The example splits wiki-search into one disjoint half of the questions per
 entry of `multi_teacher/teachers.json`, and routes each half to its own
-Qwen3.8-27B teacher job. Both teachers are the same model, so the run
-exercises the routing rather than different expertise. It uses eight H200
-GPUs, two more than the single-teacher run, because every teacher is a
-separate job:
+Qwen3.8-27B teacher. Both teachers are the same model, so the run exercises
+the routing rather than different expertise. By default every teacher is a
+sampling sub-job of the student's job (see [Teacher layouts](#teacher-layouts)),
+so the run uses eight H200 GPUs in two jobs, two more than the single-teacher
+run: a six-GPU job holding the student's training and sampling sub-jobs (one
+GPU each) and both teachers (two GPUs each), and the two-GPU judge:
 
 ```bash
 python -m recipes.distillation.multi_teacher.train
@@ -313,19 +315,21 @@ Each line of `train_episodes.jsonl` and `eval_episodes.jsonl` also records its
 
 `teacher_layout=` chooses where the teachers run:
 
-- `separate` (the default): every teacher is its own sampling-only job, as
-  described above.
-- `same_job`: every teacher is a sampling sub-job of the student's job. The
-  job holds the student's training sub-job, the student's sampling sub-job
-  (`sampling:0`), then one sampling sub-job per teacher in `teachers=` order
-  (`sampling:1`, `sampling:2`, ...). Each teacher sub-job is built as in the
-  separate layout, from its catalog model, its `job_config` file's sampling
-  sub-job, or its `external_stage_path` or `checkpoint_id`, and keeps its own GPUs, window and
-  tensor parallelism.
+- `same_job` (the default): every teacher is a sampling sub-job of the
+  student's job. The job holds the student's training sub-job
+  (`training:0`), the student's sampling sub-job (`sampling:0`), then one
+  sampling sub-job per teacher in `teachers=` order (`sampling:1`,
+  `sampling:2`, ...). Each teacher sub-job is built from its catalog model,
+  its `job_config` file's sampling sub-job, or its `external_stage_path` or
+  `checkpoint_id`, and keeps its own GPUs, window and tensor parallelism.
+- `separate`: every teacher is its own sampling-only job, built the same way.
 
 ```bash
-python -m recipes.distillation.multi_teacher.train teacher_layout=same_job
+python -m recipes.distillation.multi_teacher.train teacher_layout=separate
 ```
+
+With `separate`, the default run uses the same eight GPUs in four jobs: the
+two-GPU student, two two-GPU teachers, and the two-GPU judge.
 
 | | `separate` | `same_job` |
 |---|---|---|
@@ -362,11 +366,11 @@ Qwen3.6-35B-A3B student: the catalog's training file (8 GPUs, `sp_size` 4,
 `ep_size` 8) with a 16,384-token window, a 2e-6 learning rate, and the fused
 cross-entropy head turned off, plus a one-GPU sampler (tensor parallelism 1).
 `multi_teacher/teachers-qwen3.6-35b-a3b.json` adds three one-GPU
-Qwen3.6-35B-A3B teachers, so with `teacher_layout=same_job` the run is one
+Qwen3.6-35B-A3B teachers, so in the default `same_job` layout the run is one
 12-GPU job:
 
 ```bash
-python -m recipes.distillation.multi_teacher.train teacher_layout=same_job judge=None \
+python -m recipes.distillation.multi_teacher.train judge=None \
   job_config=multi_teacher/qwen3.6-35b-a3b-student.json \
   teachers=multi_teacher/teachers-qwen3.6-35b-a3b.json \
   group_size=1 reward_coef=0 teacher_clip=5 teacher_clip_negative=5 \

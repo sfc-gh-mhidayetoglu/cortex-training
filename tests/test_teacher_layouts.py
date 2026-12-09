@@ -483,18 +483,38 @@ def test_the_separate_layout_never_names_a_sub_job(monkeypatch, tmp_path):
     assert client.synced == [("student-job", ("student-job:sampling:0",), None)] * 2
 
 
-def test_the_multi_teacher_entrypoint_exposes_the_layout(monkeypatch):
+def test_the_multi_teacher_entrypoint_defaults_to_the_same_job_layout(monkeypatch):
     pytest.importorskip("chz")
     from recipes.distillation.multi_teacher import train as entry
 
-    assert entry.Config(config="unused").teacher_layout == "separate"
-    config = entry.Config(config="unused", teacher_layout="same_job")
+    # same_job is the default: one job holds the student and every teacher.
+    config = entry.Config(config="unused")
+    assert config.teacher_layout == "same_job"
     runner.validate_config(config)
-    submitted = runner.layout_bodies(config, runner.job_bodies(config))
+    bodies = runner.job_bodies(config)
+    submitted = runner.layout_bodies(config, bodies)
     assert list(submitted) == ["student", "judge"]
-    assert [s["model_name"] for s in submitted["student"]["sub_job_configs"]] == [
-        "Qwen/Qwen3.5-4B",
-        "Qwen/Qwen3.5-4B",
-        "Qwen/Qwen3.8-27B",
-        "Qwen/Qwen3.8-27B",
+    assert [
+        (s["job_type"], s["model_name"]) for s in submitted["student"]["sub_job_configs"]
+    ] == [
+        ("training", "Qwen/Qwen3.5-4B"),
+        ("sampling", "Qwen/Qwen3.5-4B"),
+        ("sampling", "Qwen/Qwen3.8-27B"),
+        ("sampling", "Qwen/Qwen3.8-27B"),
     ]
+    assert runner.teacher_sub_job_indices(bodies) == {"teacher/wiki-a": 1, "teacher/wiki-b": 2}
+    rows = runner.gpu_table(submitted)
+    assert [(r["job"], r["n_gpus"]) for r in rows] == [
+        ("student", 1),
+        ("student", 1),
+        ("student", 2),
+        ("student", 2),
+        ("judge", 2),
+    ]
+
+    # separate stays available: one sampling-only job per teacher.
+    config = entry.Config(config="unused", teacher_layout="separate")
+    runner.validate_config(config)
+    bodies = runner.job_bodies(config)
+    assert runner.layout_bodies(config, bodies) is bodies
+    assert list(bodies) == ["student", "teacher/wiki-a", "teacher/wiki-b", "judge"]
