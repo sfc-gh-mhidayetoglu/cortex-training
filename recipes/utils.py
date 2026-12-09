@@ -737,11 +737,14 @@ def sync_weights(
     job_id: str,
     weight_format: str | None = None,
     bucket_size: int | None = None,
+    target_sub_job_ids: Sequence[str] | None = None,
 ) -> dict:
+    """Copy the training sub-job's weights to ``target_sub_job_ids`` (default: the job's first sampler)."""
+    targets = list(target_sub_job_ids) if target_sub_job_ids is not None else [f"{job_id}:sampling:0"]
     request_id = client.weight_sync(
         job_id,
         source_sub_job_id=f"{job_id}:training:0",
-        target_sub_job_ids=[f"{job_id}:sampling:0"],
+        target_sub_job_ids=targets,
         weight_format=weight_format,
         bucket_size=bucket_size,
     )
