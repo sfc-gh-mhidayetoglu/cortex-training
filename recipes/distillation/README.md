@@ -317,7 +317,9 @@ domain: a shared tokenizer, tool turns that match its chat template, and a
 window that fits that domain's longest conversation. `job_config=`, `job_id=`,
 `judge=` and the other options work as above; set teacher job ids and files
 per entry instead of `teacher_job_id=` and `teacher_job_config=`. With
-`judge=None` the first teacher judges.
+`judge=None` the first teacher judges. `save_every=` and `resume=` save
+resumable checkpoints and resume from them (see
+[Resumable checkpoints and resume](#resumable-checkpoints-and-resume)).
 
 The example splits wiki-search into one disjoint half of the questions per
 entry of `multi_teacher/teachers.json`, and routes each half to its own
@@ -451,8 +453,8 @@ real expertise.
 
 ## Checkpoint and Evaluation
 
-The run saves a weights-only checkpoint of the student and logs its
-`checkpoint_id`. Serve it with the inference example:
+At the end, the run saves a weights-only checkpoint of the student and logs
+its `checkpoint_id`. Serve it with the inference example:
 
 ```bash
 python -m recipes.inference.serve \
@@ -466,6 +468,72 @@ write the job with
 lower its `n_gpus`, and pass `job_config=serve.json` instead of `model=` and
 `context=`. To generate from or evaluate the checkpoint, also pass
 `renderer_name=qwen3_5_disable_thinking`, as training uses thinking off.
+
+### Resumable checkpoints and resume
+
+The multi-teacher entrypoint can also save the student's training state as it
+goes and resume an interrupted run. `save_every=N` saves a `resumable`
+checkpoint (model weights and optimizer state) after every `N`th step,
+including the last, and records it in `run_state.json` under `log_path`, next
+to the run's logs. Each record holds the number of steps done, the
+`checkpoint_id`, the student job that holds it, the ids of every job of the
+run, and the batcher's state: each domain's shuffled question order and
+position, and its random state. The file also keeps the settings the
+checkpoints depend on. A run with `save_every` that finds an earlier
+`run_state.json` in its `log_path` renames it to `run_state.<time>.json`.
+`log_path` defaults to a folder under `/tmp`; give a run you may resume one
+that lasts.
+
+`resume=` restarts the run in `log_path` from one of its records: `latest`
+(the highest step), a step number, or a `checkpoint_id`.
+`resume_source_job_id=` limits the choice to the checkpoints one job saved.
+The run then continues with the next step: its learning rate, which is a
+function of the step, its questions, which come from the restored batcher,
+and its logged metrics all continue from there. There are two ways to resume:
+
+- **A new student job** (without `job_id=`): the student's training sub-job
+  starts from the checkpoint through its `source_checkpoint_info`
+  (`checkpoint_id` and the `source_job_id` that saved it), which restores the
+  model and the optimizer. The job that saved it need not still be running.
+  In the `same_job` layout the teacher sub-jobs are created again from
+  `teachers=`; teachers are frozen, so they have no state to restore. In the
+  `separate` layout teacher jobs are created again too, or attached with each
+  entry's `job_id`.
+- **The running student job** (`job_id=`): the run loads the checkpoint into
+  the job's training sub-job (`/load`, naming the saving job when it is
+  another), for example after the client stopped while the job kept running.
+
+Either way, a weight sync copies the restored student to its sampler before
+the first rollout. Records past the resume point move to `superseded` in
+`run_state.json`, because the resumed run trains those steps again and
+records its own.
+
+```bash
+# Save every 10 steps.
+python -m recipes.distillation.multi_teacher.train save_every=10 \
+  log_path=$HOME/runs/mopd-1
+# After an interruption, continue from the last checkpoint in a new job.
+python -m recipes.distillation.multi_teacher.train save_every=10 \
+  log_path=$HOME/runs/mopd-1 resume=latest
+# Or load step 20 into the student job that is still running.
+python -m recipes.distillation.multi_teacher.train save_every=10 \
+  log_path=$HOME/runs/mopd-1 resume=20 job_id=STUDENT_JOB_ID
+```
+
+Before it creates any job, a resume checks that the run matches the one that
+saved the state, and fails otherwise: the same student model, training GPU
+count and adapter (the optimizer state is sharded over the GPUs), the same
+teachers in the same order with the same models and starting weights, the same
+task, `seed`, `n_eval`, `questions_per_step`, `group_size` and per-domain
+quotas, and the same learning-rate schedule. GPUs, windows and job ids of the
+teachers, the teacher layout, and evaluation settings can change. A cosine
+schedule decays over `max_steps`, so `max_steps` must match; with
+`lr_schedule=constant` it can be raised to train on. A record at or past
+`max_steps`, and a student job file that already sets its training
+sub-job's `source_checkpoint_info`, are rejected too. Episodes in flight when
+the run stopped are played again, so a resumed run matches the uninterrupted
+one up to sampling randomness. Evaluations run at the next multiple of
+`eval_every`, and the teachers' step-0 evaluation does not run again.
 
 ## Troubleshooting
 

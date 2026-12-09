@@ -39,6 +39,20 @@ from pathlib import Path
 from typing import Any
 from typing import Protocol
 
+from recipes.distillation.checkpoints import ResumeError
+from recipes.distillation.checkpoints import batcher_state
+from recipes.distillation.checkpoints import check_fingerprint
+from recipes.distillation.checkpoints import checkpoint_record
+from recipes.distillation.checkpoints import fingerprint
+from recipes.distillation.checkpoints import new_state
+from recipes.distillation.checkpoints import parse_resume
+from recipes.distillation.checkpoints import read_state
+from recipes.distillation.checkpoints import restore_batcher
+from recipes.distillation.checkpoints import select_record
+from recipes.distillation.checkpoints import set_aside
+from recipes.distillation.checkpoints import state_path
+from recipes.distillation.checkpoints import supersede
+from recipes.distillation.checkpoints import write_state
 from recipes.distillation.domains import DomainBatcher
 from recipes.distillation.domains import TeacherRoute
 from recipes.distillation.domains import TeacherSpec
@@ -70,6 +84,7 @@ from recipes.utils import optimizer_step
 from recipes.utils import parallelism_errors
 from recipes.utils import running_jobs
 from recipes.utils import same_adapter
+from recipes.utils import save_checkpoint
 from recipes.utils import save_example_checkpoints
 from recipes.utils import sync_weights
 
@@ -157,7 +172,10 @@ class Config(Protocol):
     # teacher_layout ("separate": one job per teacher; "same_job": every teacher is a
     # sampling sub-job of the student's job). A config without teacher_layout runs
     # "separate"; the multi-teacher entrypoint defaults to "same_job". The CISPO
-    # controls (see loss_controls) are optional too and default to off.
+    # controls (see loss_controls) are optional too and default to off, as are
+    # save_every (a resumable checkpoint every N steps), resume ("latest", a step,
+    # or a checkpoint id from the run state in log_path) and resume_source_job_id
+    # (only that job's checkpoints).
     teachers: Any = None
     peak_lr: float | None = None
     teacher_layout: str = "separate"
@@ -166,6 +184,9 @@ class Config(Protocol):
     is_weight_clip_max: float | None = None
     prob_diff_mask_max_neg: float | None = None
     log_ratio_sq_coef: float | None = None
+    save_every: int = 0
+    resume: Any = None
+    resume_source_job_id: str | None = None
 
 
 class Task(Protocol):
@@ -321,6 +342,13 @@ def validate_config(config: Config) -> None:
     peak_lr = getattr(config, "peak_lr", None)
     if peak_lr is not None and not (math.isfinite(peak_lr) and peak_lr > 0):
         raise ValueError(f"peak_lr must be a finite positive number or None, got {peak_lr}")
+    save_every = getattr(config, "save_every", 0)
+    if isinstance(save_every, bool) or not isinstance(save_every, int) or save_every < 0:
+        raise ValueError(f"save_every must be a non-negative integer (0 saves no resumable checkpoints), got {save_every!r}")
+    if getattr(config, "resume", None) is not None:
+        parse_resume(config.resume)
+    elif getattr(config, "resume_source_job_id", None) is not None:
+        raise ValueError("resume_source_job_id picks the job whose checkpoint resume= names; set resume too")
     specs = teacher_specs(config)
     if specs is not None:
         if config.teacher_tau == 0:
@@ -879,11 +907,99 @@ def _teachers(
     return teachers
 
 
+def resume_plan(config: Config, bodies: dict[str, dict]) -> tuple[dict, dict] | None:
+    """The run state and the record ``resume=`` picks from ``log_path``, or None without ``resume=``.
+
+    For a new student job (no ``job_id=``), the student's training sub-job in
+    ``bodies`` starts from the record's resumable checkpoint, which restores the
+    model and the optimizer; an attached job loads it at startup instead.
+    """
+    value = getattr(config, "resume", None)
+    if value is None:
+        return None
+    state = read_state(config.log_path)
+    if state is None:
+        raise ResumeError(
+            f"no run state at {state_path(config.log_path)}: resume= needs the log_path of a run that "
+            "saved resumable checkpoints with save_every="
+        )
+    record = select_record(state["records"], parse_resume(value), getattr(config, "resume_source_job_id", None))
+    if not record.get("checkpoint_id") or not record.get("job_id"):
+        raise ResumeError(f"the record of step {record['step']} names no checkpoint_id and job_id")
+    if record["step"] >= config.max_steps:
+        raise ResumeError(
+            f"the checkpoint of step {record['step']} is at or past max_steps {config.max_steps}; raise max_steps to train on"
+        )
+    if config.job_id is None:
+        training = _sub_job(bodies["student"], "training")
+        if training.get("source_checkpoint_info"):
+            raise ValueError(
+                "the student's training sub-job already sets source_checkpoint_info; a resume starts it "
+                "from the run's checkpoint, so drop it from the job file"
+            )
+        training["source_checkpoint_info"] = {
+            "checkpoint_id": record["checkpoint_id"],
+            "source_job_id": record["job_id"],
+        }
+    return state, record
+
+
+def run_fingerprint(
+    config: Config, bodies: dict[str, dict], task: Task, quotas: dict[Any, int], peak_lr: float
+) -> dict[str, Any]:
+    """What this run's checkpoints depend on (see :func:`checkpoints.fingerprint`)."""
+    training_sub = _sub_job(bodies["student"], "training")
+    training = training_sub.get("training_config") or {}
+    teachers = []
+    for role in _teacher_roles(bodies):
+        sampler = _sub_job(bodies[role], "sampling")
+        teachers.append(
+            {"role": role, "model": sampler.get("model_name"), "source": sampler.get("source_checkpoint_info")}
+        )
+    schedule: dict[str, Any] = {
+        "peak_lr": peak_lr,
+        "lr_schedule": config.lr_schedule,
+        "warmup_steps": config.warmup_steps,
+        "min_lr_ratio": config.min_lr_ratio,
+    }
+    if config.lr_schedule == "cosine":
+        # The cosine decays over max_steps; a constant schedule can be extended.
+        schedule["max_steps"] = config.max_steps
+    return fingerprint(
+        student={
+            "model": training_sub.get("model_name"),
+            "n_gpus": training.get("n_gpus"),
+            "lora": bool(training.get("peft_config")),
+        },
+        teachers=teachers,
+        data={
+            "task": task.name,
+            "seed": config.seed,
+            "n_eval": config.n_eval,
+            "questions_per_step": config.questions_per_step,
+            "group_size": config.group_size,
+            "quotas": {str(domain): quota for domain, quota in quotas.items()},
+        },
+        schedule=schedule,
+    )
+
+
+def _resumable_checkpoint_id(client: Any, job_id: str, result: dict) -> str:
+    """The id of the resumable checkpoint a save just made: from its result, else the job's newest."""
+    if result.get("checkpoint_id"):
+        return str(result["checkpoint_id"])
+    listed = [cp for cp in client.list_checkpoints(job_id) if cp.get("checkpoint_type") == "resumable"]
+    if not listed:
+        raise RuntimeError(f"job {job_id} lists no resumable checkpoint after a save")
+    return str(max(listed, key=lambda cp: str(cp.get("created_at") or ""))["checkpoint_id"])
+
+
 def _train(config: Config, task: Task) -> None:
     from tinker_cookbook.tokenizer_utils import get_tokenizer
 
     validate_config(config)
     bodies = job_bodies(config)
+    resume = resume_plan(config, bodies)
     # bodies has one body per role and drives the checks below; submitted is what
     # the layout creates (the same, or one student job holding every teacher).
     submitted = layout_bodies(config, bodies)
@@ -1046,6 +1162,27 @@ def _train(config: Config, task: Task) -> None:
             "questions per step by domain: %s",
             ", ".join(f"{d}={q}" for d, q in batcher.quotas.items()),
         )
+    save_every = getattr(config, "save_every", 0)
+    current = run_fingerprint(config, bodies, task, batcher.quotas, peak_lr)
+    start_step = 0
+    state: dict[str, Any] | None = None
+    if resume is not None:
+        state, record = resume
+        check_fingerprint(state["fingerprint"], current, state_path(config.log_path))
+        restore_batcher(batcher, train_pools, record["batcher"])
+        start_step = record["step"]
+        logger.info(
+            "resuming after step %d from checkpoint %s of job %s, %s",
+            start_step,
+            record["checkpoint_id"],
+            record["job_id"],
+            f"loading it into job {config.job_id}" if config.job_id else "in a new student job",
+        )
+    elif save_every:
+        earlier = set_aside(config.log_path)
+        if earlier is not None:
+            logger.warning("moved the earlier run state in %s to %s", config.log_path, earlier)
+        state = new_state(current)
     log_dir = Path(config.log_path)
     log_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1085,8 +1222,51 @@ def _train(config: Config, task: Task) -> None:
         else:
             # judge=None: the first teacher judges, in its own job or sub-job.
             judge_job, judge_sampler = routes[0].job_id, routes[0].sub_job_id
+        weight_format = "lora" if student_lora else None
+        if resume is not None:
+            if config.job_id is not None:
+                source = record["job_id"] if record["job_id"] != student_job else None
+                request_id = client.load(student_job, record["checkpoint_id"], source_job_id=source)
+                client.poll_request(student_job, request_id)
+            # A new job's sampler starts from the base weights, and an attached one serves later steps.
+            sync_weights(
+                client,
+                student_job,
+                weight_format=weight_format,
+                bucket_size=config.weight_sync_bucket_size,
+                target_sub_job_ids=sync_targets,
+            )
+            dropped = supersede(state, start_step)
+            if dropped:
+                logger.info("set aside the records of steps %s, past the resume point", dropped)
+        if state is not None:
+            write_state(config.log_path, state)
         ml_logger = setup_logging(config, client=client, job_id=student_job)
         history: list[dict[str, float]] = []
+
+        def save_resumable(steps_done: int, metrics: dict[str, float]) -> None:
+            if not save_every or steps_done % save_every:
+                return
+            save_start = time.time()
+            result = save_checkpoint(client, student_job, checkpoint_type="resumable")
+            result["checkpoint_id"] = _resumable_checkpoint_id(client, student_job, result)
+            state["records"].append(
+                checkpoint_record(
+                    steps_done,
+                    result,
+                    job_id=student_job,
+                    batcher=batcher_state(batcher, train_pools),
+                    jobs=job_ids,
+                )
+            )
+            write_state(config.log_path, state)
+            metrics["time/save"] = time.time() - save_start
+            logger.info(
+                "step %d: saved resumable checkpoint_id=%s from job %s",
+                steps_done,
+                result["checkpoint_id"],
+                student_job,
+            )
 
         def evaluate(step: int) -> dict[str, float]:
             start = time.time()
@@ -1139,7 +1319,7 @@ def _train(config: Config, task: Task) -> None:
             history.append({"step": step, **metrics})
             return metrics
 
-        for step in range(config.max_steps):
+        for step in range(start_step, config.max_steps):
             start = time.time()
             metrics: dict[str, float] = {
                 "progress/step": step,
@@ -1175,6 +1355,7 @@ def _train(config: Config, task: Task) -> None:
             kept = [(e, a) for e, a in zip(episodes, advantages) if e.spans[0]]
             if not kept:
                 logger.warning("step %d: every episode was empty, skipping the update", step)
+                save_resumable(step + 1, metrics)
                 ml_logger.log_metrics(metrics, step=step)
                 continue
             episodes = [e for e, _ in kept]
@@ -1267,7 +1448,7 @@ def _train(config: Config, task: Task) -> None:
             sync_weights(
                 client,
                 student_job,
-                weight_format="lora" if student_lora else None,
+                weight_format=weight_format,
                 bucket_size=config.weight_sync_bucket_size,
                 target_sub_job_ids=sync_targets,
             )
@@ -1278,16 +1459,18 @@ def _train(config: Config, task: Task) -> None:
                     "train/sequences": float(len(sequences)),
                     "train/agent_tokens": float(n_tokens),
                     "time/train": time.time() - train_start,
-                    "time/total": time.time() - start,
                 }
             )
+            save_resumable(step + 1, metrics)
+            metrics["time/total"] = time.time() - start
             ml_logger.log_metrics(metrics, step=step)
 
         if config.eval_every > 0:
             ml_logger.log_metrics(evaluate(config.max_steps), step=config.max_steps)
             logger.info(
-                "%s accuracy: step 0 %.4f, final %.4f",
+                "%s accuracy: step %d %.4f, final %.4f",
                 task.name,
+                history[0]["step"],
                 history[0]["test/correct"],
                 history[-1]["test/correct"],
             )

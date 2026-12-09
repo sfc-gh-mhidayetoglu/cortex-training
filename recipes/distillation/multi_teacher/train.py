@@ -103,6 +103,16 @@ class Config:
     teacher_prompts_per_request: int | None = 8
     seed: int = 0
 
+    # A resumable checkpoint (model and optimizer) every save_every steps, recorded with the
+    # data position in run_state.json under log_path; 0 saves none.
+    save_every: int = 0
+    # Resume the run in log_path: "latest", a step, or a checkpoint id from run_state.json.
+    # With job_id= the checkpoint loads into that running student job; without it a new
+    # student job starts from it, and the teachers are created again from teachers=.
+    resume: str | None = None
+    # Only resume from checkpoints this job saved.
+    resume_source_job_id: str | None = None
+
     weight_sync_bucket_size: int | None = None
     debug_image_tag: str | None = None
     log_path: str = "/tmp/cortex-training-recipes/multi-teacher-distillation"
