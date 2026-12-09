@@ -144,6 +144,8 @@ class Episode:
     final: str = ""
     end: str = ""
     reward: float = 0.0
+    # The task domain, which picks the teacher that scores the episode; None with one teacher.
+    domain: str | None = None
 
     @property
     def agent_tokens(self) -> int:
@@ -166,17 +168,27 @@ def run_episodes(
     max_seq_len: int,
     want_logprobs: bool,
     max_prompts_per_request: int | None = None,
+    tools_for: Callable[[Any], list] | None = None,
+    call_tool_for: Callable[[Any, str, dict], str] | None = None,
+    domain_of: Callable[[Any], str | None] | None = None,
 ) -> list[Episode]:
     """Play ``repeats`` episodes per problem with ``formats[0]``'s model as the agent.
 
     Episodes advance in lockstep: each round sends one batched generate request
     for every episode still running, then runs the tool calls it produced.
+    ``tools_for`` and ``call_tool_for`` replace ``tools`` and ``call_tool`` per
+    problem, so problems from tasks with different tools share one loop, and
+    ``domain_of`` records each episode's domain.
     """
     episodes = [
         Episode(
             problem,
-            [f.first_prompt(user_message(problem), tools) for f in formats],
+            [
+                f.first_prompt(user_message(problem), tools_for(problem) if tools_for else tools)
+                for f in formats
+            ],
             [[] for _ in formats],
+            domain=domain_of(problem) if domain_of else None,
         )
         for problem in problems
         for _ in range(repeats)
@@ -218,7 +230,10 @@ def run_episodes(
             if turn == max_turns - 1:
                 e.end = "max_turns"
                 continue
-            outputs = [call_tool(name, args) for name, args in calls]
+            outputs = [
+                call_tool_for(e.problem, name, args) if call_tool_for else call_tool(name, args)
+                for name, args in calls
+            ]
             for k, f in enumerate(formats):
                 e.ids[k].extend(f.tool_turn(outputs))
     for e in episodes:
@@ -226,26 +241,31 @@ def run_episodes(
     return episodes
 
 
-def teacher_scoring_inputs(episodes: Sequence[Episode]) -> tuple[list[list[int]], list[list[int]]]:
-    """Per episode, the teacher's prompt and the rest of its conversation through the last agent turn."""
+def teacher_scoring_inputs(
+    episodes: Sequence[Episode], k: int = 1
+) -> tuple[list[list[int]], list[list[int]]]:
+    """Per episode, the teacher's prompt and the rest of its conversation through the last agent turn.
+
+    ``k`` picks the teacher's chat format among the episode's formats.
+    """
     prompts, rests = [], []
     for e in episodes:
-        first = e.spans[1][0][0]
-        last_start, last_len = e.spans[1][-1]
-        prompts.append(e.ids[1][:first])
-        rests.append(e.ids[1][first : last_start + last_len])
+        first = e.spans[k][0][0]
+        last_start, last_len = e.spans[k][-1]
+        prompts.append(e.ids[k][:first])
+        rests.append(e.ids[k][first : last_start + last_len])
     return prompts, rests
 
 
 def agent_teacher_logprobs(
-    episodes: Sequence[Episode], teacher_scores: Sequence[Sequence[float]]
+    episodes: Sequence[Episode], teacher_scores: Sequence[Sequence[float]], k: int = 1
 ) -> list[list[float]]:
     """The teacher's logprob of each agent token, in the order the agent wrote them."""
     out = []
     for e, scores in zip(episodes, teacher_scores):
-        first = e.spans[1][0][0]
+        first = e.spans[k][0][0]
         out.append(
-            [lp for start, n in e.spans[1] for lp in scores[start - first : start - first + n]]
+            [lp for start, n in e.spans[k] for lp in scores[start - first : start - first + n]]
         )
     return out
 
@@ -303,8 +323,12 @@ def judge(
     judge_prompt: Callable[[Any, str], str],
     judge_verdict: Callable[[str], float],
     max_prompts_per_request: int | None = None,
+    judge_verdict_for: Callable[[Any, str], float] | None = None,
 ) -> None:
-    """Grade every episode that ended with a final answer; the rest score 0."""
+    """Grade every episode that ended with a final answer; the rest score 0.
+
+    ``judge_verdict_for(problem, text)`` replaces ``judge_verdict`` per problem.
+    """
     for e in episodes:
         e.reward = 0.0
     answered = [e for e in episodes if e.end == "answer" and e.final]
@@ -318,7 +342,8 @@ def judge(
     results = generate_results(client, job_id, prompts, params, max_prompts_per_request)
     for e, result in zip(answered, results):
         tokens = [int(t) for t in result.get("token_ids") or []]
-        e.reward = judge_verdict(fmt.tok.decode(tokens, skip_special_tokens=True))
+        text = fmt.tok.decode(tokens, skip_special_tokens=True)
+        e.reward = judge_verdict_for(e.problem, text) if judge_verdict_for else judge_verdict(text)
 
 
 def episode_metrics(prefix: str, episodes: Sequence[Episode]) -> dict[str, float]:
@@ -351,6 +376,8 @@ def write_episodes(
                 "turns": e.turns,
                 "tool_calls": e.tool_calls,
             }
+            if e.domain is not None:
+                row["domain"] = e.domain
             if i < transcripts and e.spans[0]:
                 row["transcript"] = fmt.tok.decode(
                     e.ids[0][e.spans[0][0][0] :], skip_special_tokens=False
