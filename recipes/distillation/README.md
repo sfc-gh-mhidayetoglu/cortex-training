@@ -349,7 +349,9 @@ the total. The merged job is written to
 `configs/<student>-<context>-<hardware>-<mode>-student-with-teachers.json`.
 
 On QA6, a job started sampling sub-jobs of different models (a Qwen3.5-4B
-student next to Qwen3.8-27B teachers), and weight syncs to `sampling:0` left
+student next to Qwen3.8-27B teachers) and of different weights (a
+Qwen3.6-35B-A3B student next to three teachers, each started from a
+`checkpoint_id` saved by another job), and weight syncs to `sampling:0` left
 every teacher's log-probs bit-identical. Sub-jobs started from
 `external_stage_path` weights have not been tried in this layout.
 
