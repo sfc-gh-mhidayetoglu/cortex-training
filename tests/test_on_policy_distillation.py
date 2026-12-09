@@ -24,6 +24,8 @@ from recipes.utils import collate
 
 from cortex_training import wire
 
+# _patch_runner replaces it; the tests of the records themselves use the original.
+_REAL_WRITE_JOB_RECORDS = runner.write_job_records
 
 @dataclass
 class _Config:
@@ -692,23 +694,43 @@ def test_a_sampler_job_config_with_duplicate_samplers_is_rejected(tmp_path, role
         runner.job_bodies(_Config(**{f"{role}_job_config": str(path)}))
 
 
-def test_write_job_records_writes_student_teacher_and_judge(tmp_path, monkeypatch):
-    monkeypatch.setattr(runner, "CONFIGS_DIR", tmp_path)
+def test_write_job_records_writes_student_teacher_and_judge_under_the_log_path(tmp_path):
     bodies = {
         "student": {"sub_job_configs": [{"job_type": "training"}, {"job_type": "sampling"}]},
         "teacher": {"sub_job_configs": [{"job_type": "sampling"}]},
         "judge": {"sub_job_configs": [{"job_type": "sampling"}]},
     }
 
-    paths = runner.write_job_records(_Config(), bodies)
+    paths = runner.write_job_records(_Config(log_path=str(tmp_path / "run")), bodies)
 
     assert {path.name for path in paths} == {
         "qwen3.5-2b-standard-h200-full-student.json",
         "qwen3.8-27b-teacher.json",
         "qwen3-30b-a3b-judge.json",
     }
-    # Attached or job_config= jobs write no record.
-    assert runner.write_job_records(_Config(job_id="s", teacher_job_id="t", judge_job_id="j"), bodies) == []
+    assert {path.parent for path in paths} == {tmp_path / "run" / "configs"}
+    assert json.loads(paths[0].read_text()) in bodies.values()
+    # Attached or job_config= jobs write no record, and leave no folder behind.
+    other = tmp_path / "attached"
+    config = _Config(job_id="s", teacher_job_id="t", judge_job_id="j", log_path=str(other))
+    assert runner.write_job_records(config, bodies) == []
+    assert not other.exists()
+
+
+def test_a_run_writes_no_job_record_into_the_source_tree(monkeypatch, tmp_path):
+    client = _FakeClient()
+    _patch_runner(monkeypatch, client)
+    monkeypatch.setattr(runner, "write_job_records", _REAL_WRITE_JOB_RECORDS)
+    before = sorted(p for p in Path(runner.__file__).parent.rglob("*.json"))
+
+    runner._train(_Config(log_path=str(tmp_path), max_steps=1, eval_every=0), _Task())
+
+    assert sorted(p.name for p in (tmp_path / "configs").iterdir()) == [
+        "qwen3-30b-a3b-judge.json",
+        "qwen3.5-2b-standard-h200-full-student.json",
+        "qwen3.8-27b-teacher.json",
+    ]
+    assert sorted(p for p in Path(runner.__file__).parent.rglob("*.json")) == before
 
 
 # --- end to end with a fake client --------------------------------------------
@@ -832,7 +854,7 @@ class _FakeClient:
 def _patch_runner(monkeypatch, client, tokenizer_for=lambda model: _Tokenizer()) -> list:
     """Route ``_train`` to ``client`` with fake tokenizers; return the logged metrics."""
     logged = []
-    # The jobs are built from the catalog; keep each run's record out of the tree.
+    # Job records are tested on their own; the runs here write none.
     monkeypatch.setattr(runner, "write_job_records", lambda *args, **kwargs: [])
     monkeypatch.setattr(runner, "make_client", lambda path, connection=None, **kw: client)
     monkeypatch.setattr(

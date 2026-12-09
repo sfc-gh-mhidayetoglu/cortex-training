@@ -140,8 +140,8 @@ judge:
   `judge_gpus=` (default 2).
 
 Each run writes the jobs it builds from the catalog (not `job_config=` files or
-attached jobs) to `recipes/distillation/configs/` (gitignored). To
-customize them, edit copies and pass them back with `job_config=`,
+attached jobs) to `configs/` under its `log_path`, next to its logs. To
+customize them, edit copies and pass their paths back with `job_config=`,
 `teacher_job_config=` and `judge_job_config=`. To attach to running jobs
 instead, use `job_id=`, `teacher_job_id=` and `judge_job_id=`; attached jobs
 are left running, so several runs can share one teacher and one judge. To build
@@ -411,7 +411,7 @@ run fails before creating any job if a teacher asks for other hardware, warns
 when a teacher's job file sets job-level options it cannot carry over (only
 its sampling sub-job is used), and logs a table of every sub-job's GPUs with
 the total. The merged job is written to
-`configs/<student>-<context>-<hardware>-<mode>-student-with-teachers.json`.
+`<log_path>/configs/<student>-<context>-<hardware>-<mode>-student-with-teachers.json`.
 
 In testing, a job started sampling sub-jobs of different models (a Qwen3.5-4B
 student next to Qwen3.8-27B teachers) and of different weights (a

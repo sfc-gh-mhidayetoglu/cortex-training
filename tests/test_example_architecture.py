@@ -1475,8 +1475,8 @@ def test_job_configs_come_from_the_catalog():
     assert not (EXAMPLES / "inference" / "configs").exists()
     assert not hasattr(utils, "sampling_job_body")
     # Distillation builds its student and teacher jobs from the catalog too, via
-    # make_distillation_config and recipes/distillation/overrides.json; configs/
-    # is a gitignored per-run output and holds no committed job files.
+    # make_distillation_config and recipes/distillation/overrides.json, and writes
+    # each run's jobs under its log_path, never to a configs/ folder in the tree.
     assert hasattr(utils, "make_distillation_config")
     assert (EXAMPLES / "distillation" / "overrides.json").is_file()
     distillation_configs = EXAMPLES / "distillation" / "configs"

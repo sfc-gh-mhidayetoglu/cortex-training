@@ -80,9 +80,7 @@ logging.getLogger("httpx").setLevel(logging.WARN)
 logging.getLogger("urllib3").setLevel(logging.WARN)
 
 _EXAMPLE_DIR = Path(__file__).resolve().parent
-# Each run writes the jobs it built here (the folder is not committed).
-CONFIGS_DIR = _EXAMPLE_DIR / "configs"
-_CONFIG_SEARCH_DIRS = (_EXAMPLE_DIR, CONFIGS_DIR)
+_CONFIG_SEARCH_DIRS = (_EXAMPLE_DIR,)
 _OVERRIDES = _EXAMPLE_DIR / "overrides.json"
 _LR_SCHEDULES = ("constant", "cosine")
 TEACHER_LAYOUTS = ("separate", "same_job")
@@ -687,16 +685,21 @@ def _log_gpu_table(rows: list[dict[str, Any]]) -> None:
     logger.info("GPUs by sub-job (%d jobs, %d GPUs in all):\n%s", jobs, total, "\n".join(lines))
 
 
+def job_records_dir(config: Config) -> Path:
+    """Where a run writes the jobs it built: ``configs/`` under its ``log_path``."""
+    return Path(config.log_path) / "configs"
+
+
 def write_job_records(config: Config, bodies: dict[str, dict]) -> list[Path]:
-    """Write the jobs this run built to ``configs/``, before submitting them.
+    """Write the jobs this run built to :func:`job_records_dir`, before submitting them.
 
     The files are this run's generated bodies -- a reproducible starting point to
     copy, edit, and pass back with ``job_config=`` / ``teacher_job_config=`` /
-    ``judge_job_config=``. They keep any debug image tag, and the folder is
-    gitignored, so the tag is never committed. A job built from a file, or
-    attached to with a job id, writes no record.
+    ``judge_job_config=``. They keep any debug image tag and live with the run's
+    logs, outside the source tree. A job built from a file, or attached to with
+    a job id, writes no record.
     """
-    CONFIGS_DIR.mkdir(parents=True, exist_ok=True)
+    records_dir = job_records_dir(config)
     mode = "lora" if config.lora else "full"
     targets = {
         "student": (
@@ -729,7 +732,8 @@ def write_job_records(config: Config, bodies: dict[str, dict]) -> list[Path]:
     for role, body in bodies.items():
         built, name = targets[role]
         if built and name:
-            path = CONFIGS_DIR / name
+            records_dir.mkdir(parents=True, exist_ok=True)
+            path = records_dir / name
             path.write_text(json.dumps(body, indent=2) + "\n", encoding="utf-8")
             written.append(path)
     if written:

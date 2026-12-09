@@ -407,10 +407,9 @@ def test_a_stage_path_conflicting_with_the_teacher_file_is_rejected(tmp_path):
         runner.job_bodies(_MultiConfig(teachers=teachers))
 
 
-def test_write_job_records_names_each_domains_teacher(tmp_path, monkeypatch):
-    monkeypatch.setattr(runner, "CONFIGS_DIR", tmp_path)
+def test_write_job_records_names_each_domains_teacher(tmp_path):
     teachers = [{"domain": "a"}, {"domain": "b", "job_id": "attached"}]
-    config = _MultiConfig(teachers=teachers)
+    config = _MultiConfig(teachers=teachers, log_path=str(tmp_path))
 
     paths = runner.write_job_records(config, runner.job_bodies(config))
 

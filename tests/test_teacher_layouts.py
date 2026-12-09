@@ -270,9 +270,8 @@ def test_weight_sync_never_targets_a_teacher_sub_job():
         )
 
 
-def test_the_same_job_record_is_the_merged_job(tmp_path, monkeypatch):
-    monkeypatch.setattr(runner, "CONFIGS_DIR", tmp_path)
-    config = _SameJobConfig()
+def test_the_same_job_record_is_the_merged_job(tmp_path):
+    config = _SameJobConfig(log_path=str(tmp_path))
     submitted = runner.layout_bodies(config, runner.job_bodies(config))
 
     paths = runner.write_job_records(config, submitted)
@@ -283,14 +282,13 @@ def test_the_same_job_record_is_the_merged_job(tmp_path, monkeypatch):
     }
     record = json.loads(
         (
-            tmp_path / "qwen3.5-2b-standard-h200-full-student-with-teachers.json"
+            tmp_path / "configs" / "qwen3.5-2b-standard-h200-full-student-with-teachers.json"
         ).read_text()
     )
     assert len(record["sub_job_configs"]) == 4
 
 
-def test_the_same_job_record_is_named_after_the_student_files_model(tmp_path, monkeypatch):
-    monkeypatch.setattr(runner, "CONFIGS_DIR", tmp_path / "configs")
+def test_the_same_job_record_is_named_after_the_student_files_model(tmp_path):
     student = tmp_path / "student.json"
     student.write_text(
         json.dumps(
@@ -303,7 +301,7 @@ def test_the_same_job_record_is_named_after_the_student_files_model(tmp_path, mo
             }
         )
     )
-    config = _SameJobConfig(job_config=str(student))
+    config = _SameJobConfig(job_config=str(student), log_path=str(tmp_path / "run"))
     submitted = runner.layout_bodies(config, runner.job_bodies(config))
 
     paths = runner.write_job_records(config, submitted)
