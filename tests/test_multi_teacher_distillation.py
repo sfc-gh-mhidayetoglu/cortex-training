@@ -778,3 +778,84 @@ def test_entrypoint_splits_wiki_search_across_the_example_teachers(monkeypatch):
     bodies = runner.job_bodies(config)
     assert list(bodies) == ["student", "teacher/wiki-a", "teacher/wiki-b", "judge"]
     assert {_sub(bodies[f"teacher/{d}"], "sampling")["model_name"] for d in task.domains} == {"Qwen/Qwen3.8-27B"}
+
+
+def test_domain_tasks_give_each_teacher_its_own_task_and_split_shared_ones(monkeypatch):
+    pytest.importorskip("chz")
+    from recipes.distillation.multi_teacher import train as entry
+
+    teachers = json.dumps([{"domain": "math"}, {"domain": "wiki-a"}, {"domain": "wiki-b"}])
+    config = entry.Config(config="unused", teachers=teachers, domain_tasks="gsm8k-calculator, wiki-search,wiki-search")
+
+    task = entry.domain_task(config)
+
+    assert task.domains == ["math", "wiki-a", "wiki-b"]
+    assert type(task.task("math")).__name__ == "Gsm8kCalculatorTask"
+    assert [(t.part, t.parts) for t in (task.task("wiki-a"), task.task("wiki-b"))] == [(0, 2), (1, 2)]
+    assert task.task("wiki-a").base is task.task("wiki-b").base
+    assert task.tools_for(domains.DomainProblem("math", None))[0]["function"]["name"] == "calculate"
+
+
+@pytest.mark.parametrize(
+    ("domain_tasks", "message"),
+    [("wiki-search", "names 1 tasks for 2 teachers"), ("wiki-search,chess", r"unknown tasks \['chess'\]")],
+)
+def test_domain_tasks_must_name_a_known_task_per_teacher(domain_tasks, message):
+    pytest.importorskip("chz")
+    from recipes.distillation.multi_teacher import train as entry
+
+    with pytest.raises(ValueError, match=message):
+        entry.domain_task(entry.Config(config="unused", domain_tasks=domain_tasks))
+
+
+# --- gsm8k-calculator -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [("48 + 48/2", "72"), ("1,200 * 3", "3600"), ("(5 - 2) ** 2 % 4", "1"), ("7 / 2", "3.5"), ("-3 // 2", "-2")],
+)
+def test_calculate_evaluates_arithmetic(expression, expected):
+    from recipes.distillation.tasks import gsm8k_calculator
+
+    assert gsm8k_calculator.calculate(expression) == expected
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        ({"expression": "__import__('os')"}, "unsupported expression element"),
+        ({"expression": "2 ** 1000"}, "exponent 1000 is larger"),
+        ({"expression": "1 / 0"}, "division by zero"),
+        ({"expression": "1 +"}, "Error:"),
+        ({}, "requires the argument 'expression'"),
+    ],
+)
+def test_calculator_errors_come_back_as_text(arguments, message):
+    from recipes.distillation.tasks import gsm8k_calculator
+
+    text = gsm8k_calculator.Gsm8kCalculatorTask().call_tool("calculate", arguments)
+    assert text.startswith("Error:") and message in text
+
+
+def test_gsm8k_loads_train_and_a_fixed_test_sample_with_final_answers(monkeypatch):
+    pytest.importorskip("datasets")
+    from recipes.distillation.tasks import gsm8k_calculator
+
+    def fake_load_dataset(name, config, split, revision):
+        assert (name, config, revision) == (gsm8k_calculator.DATASET, "main", gsm8k_calculator.REVISION)
+        return [{"question": f"{split} q{i}", "answer": f"work\n#### 1,00{i}"} for i in range(5)]
+
+    monkeypatch.setattr("datasets.load_dataset", fake_load_dataset)
+    task = gsm8k_calculator.Gsm8kCalculatorTask()
+
+    problems = task.load(seed=0, n_eval=2)
+
+    assert len(problems.train) == 5 and len(problems.eval) == 2
+    assert {q.question.split()[0] for q in problems.train} == {"train"}
+    assert {q.question.split()[0] for q in problems.eval} == {"test"}
+    assert {q.answer for q in problems.train} == {f"100{i}" for i in range(5)}
+    assert problems == task.load(seed=0, n_eval=2)
+    prompt = task.judge_prompt(problems.eval[0], "The answer is 1001.")
+    assert problems.eval[0].answer in prompt and "The answer is 1001." in prompt
+    assert task.judge_verdict("Yes") == 1.0 and task.judge_verdict("no") == 0.0

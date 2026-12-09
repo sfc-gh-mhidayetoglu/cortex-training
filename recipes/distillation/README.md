@@ -270,6 +270,16 @@ separate job:
 python -m recipes.distillation.multi_teacher.train
 ```
 
+`domain_tasks=` gives each teacher its own task instead, as a comma-separated
+list in `teachers=` order: `wiki-search`, or `gsm8k-calculator` (GSM8K math
+word problems with one `calculate` tool for arithmetic, judged against the
+reference's final number). Teachers that name the same task get disjoint
+slices of it. For example, with teachers `math`, `wiki-a` and `wiki-b`,
+`domain_tasks=gsm8k-calculator,wiki-search,wiki-search` gives the first all of
+GSM8K and splits wiki-search between the other two. GSM8K has far more
+questions than wiki-search, so set each teacher's `weight` to balance the
+steps.
+
 To train like multi-teacher on-policy distillation papers (one rollout per
 question, no reward in the loss, a symmetric clip, and a constant learning
 rate), add:

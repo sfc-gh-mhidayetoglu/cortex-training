@@ -9,6 +9,7 @@ from recipes.distillation.runner import job_bodies
 from recipes.distillation.runner import teacher_specs
 from recipes.distillation.runner import train
 from recipes.distillation.runner import validate_config
+from recipes.distillation.tasks.gsm8k_calculator import Gsm8kCalculatorTask
 from recipes.distillation.tasks.wiki_search import DEFAULT_INDEX_DIR
 from recipes.distillation.tasks.wiki_search import WikiSearchTask
 from recipes.utils import DEFAULT_DISTILLATION_CONTEXT
@@ -57,6 +58,9 @@ class Config:
     job_config: str | None = None
     judge_job_config: str | None = None
     index_dir: str = str(DEFAULT_INDEX_DIR)
+    # Each teacher's task, comma-separated in the teachers' order (see TASKS); teachers
+    # naming the same task get disjoint slices of it. None gives every teacher wiki-search.
+    domain_tasks: str | None = None
 
     questions_per_step: int = 32
     group_size: int = 4
@@ -103,6 +107,40 @@ class Config:
     teacher_job_config: str | None = None
 
 
+TASKS = {
+    "wiki-search": lambda config: WikiSearchTask(index_dir=config.index_dir),
+    "gsm8k-calculator": lambda config: Gsm8kCalculatorTask(),
+}
+
+
+def task_names(config: Config) -> list[str]:
+    """Each teacher's task, in the teachers' order: ``domain_tasks=``, or wiki-search for every teacher."""
+    specs = teacher_specs(config) or []
+    if config.domain_tasks is None:
+        return ["wiki-search"] * len(specs)
+    names = [name.strip() for name in config.domain_tasks.split(",")]
+    if len(names) != len(specs):
+        raise ValueError(f"domain_tasks names {len(names)} tasks for {len(specs)} teachers; name one per teacher")
+    unknown = sorted(set(names) - set(TASKS))
+    if unknown:
+        raise ValueError(f"unknown tasks {unknown} in domain_tasks; known: {sorted(TASKS)}")
+    return names
+
+
+def domain_task(config: Config) -> MultiDomainTask:
+    """One domain per teacher, in the teachers' order; a task named by several teachers is split between them."""
+    specs = teacher_specs(config) or []
+    names = task_names(config)
+    tasks = {name: TASKS[name](config) for name in dict.fromkeys(names)}
+    domains = []
+    for spec, name in zip(specs, names):
+        sharing = [i for i, other in enumerate(names) if other == name]
+        part = sharing.index(len(domains))
+        task = tasks[name] if len(sharing) == 1 else SplitTask(tasks[name], part, len(sharing))
+        domains.append((spec.domain, task))
+    return MultiDomainTask(domains)
+
+
 def wiki_search_domains(config: Config) -> MultiDomainTask:
     """Wiki-search split into one disjoint question slice per teacher, in the teachers' order."""
     specs = teacher_specs(config) or []
@@ -111,11 +149,13 @@ def wiki_search_domains(config: Config) -> MultiDomainTask:
 
 
 def main(config: Config) -> None:
-    train(config, wiki_search_domains(config))
+    train(config, domain_task(config))
 
 
 __all__ = [
+    "TASKS",
     "Config",
+    "domain_task",
     "job_bodies",
     "main",
     "train",
