@@ -208,6 +208,90 @@ ended, with a few full transcripts per step.
 | `max_prompts_per_request=`, `teacher_prompts_per_request=` | 32, 8 | Split generate and teacher-scoring requests into chunks |
 | `wandb_project=`, `sf_tracking=` | off | [Experiment tracking](../../docs/guides/operations/wandb.md) |
 
+## Multiple teachers
+
+A student can learn several task domains at once, each from its own frozen
+teacher: for example, one teacher per domain, each RL-trained from the
+student's base model. `recipes/distillation/multi_teacher/train.py` runs the
+same loop with `teachers=`, a JSON file (or inline JSON) that names one teacher
+per domain:
+
+```json
+{
+  "teachers": [
+    {"domain": "swe", "teacher": "Qwen/Qwen3.6-35B-A3B", "gpus": 4,
+     "external_stage_path": "@MY_DB.MY_SCHEMA.MODEL_IMPORT/swe-teacher"},
+    {"domain": "sql", "job_id": "TEACHER_JOB_ID"},
+    {"domain": "docs", "job_config": "docs-teacher.json", "weight": 0.5}
+  ]
+}
+```
+
+Each entry takes `domain` plus one way to get the job: `teacher` (a catalog
+model, defaulting to `teacher=`), `job_config` (a job file used as is), or
+`job_id` (attach to a running job that the entry describes; it is left
+running). `external_stage_path` starts the teacher from your own weights on a
+stage (see [Start a Job From Your Own Weights](../../docs/guides/training/external-weights.md));
+set `tokenizer` to a local copy of those weights' tokenizer files if it differs
+from the base model's. `context`, `max_seq_len` and `gpus` size a catalog
+teacher and default to `teacher_context=`, `teacher_max_seq_len=` and
+`teacher_gpus=`. `weight` is the domain's share of each step's questions; set
+it on every teacher or none. Without weights, domains are sampled in
+proportion to their training questions.
+
+The task is a `MultiDomainTask` that combines one task per domain, and every
+episode records its domain. Each step takes a fixed number of questions from
+each domain, scores each domain's episodes with that domain's teacher (all
+teachers at once), and puts the scores back in episode order before building
+`teacher_log_probs_shifted`. The server applies one `grpo` teacher term to
+every row and never sees which teacher scored it. Before it creates any job,
+the example runs the single-teacher checks for every teacher against its own
+domain: a shared tokenizer, tool turns that match its chat template, and a
+window that fits that domain's longest conversation. `job_config=`, `job_id=`,
+`judge=` and the other options work as above; set teacher job ids and files
+per entry instead of `teacher_job_id=` and `teacher_job_config=`. With
+`judge=None` the first teacher judges.
+
+The example splits wiki-search into one disjoint half of the questions per
+entry of `multi_teacher/teachers.json`, and routes each half to its own
+Qwen3.8-27B teacher job. Both teachers are the same model, so the run
+exercises the routing rather than different expertise. It uses eight H200
+GPUs, two more than the single-teacher run, because every teacher is a
+separate job:
+
+```bash
+python -m recipes.distillation.multi_teacher.train
+```
+
+To train like multi-teacher on-policy distillation papers (one rollout per
+question, no reward in the loss, a symmetric clip, and a constant learning
+rate), add:
+
+```bash
+python -m recipes.distillation.multi_teacher.train \
+  group_size=1 reward_coef=0 teacher_clip=5 teacher_clip_negative=5 \
+  lr_schedule=constant warmup_steps=0 peak_lr=2e-6
+```
+
+`peak_lr=` replaces the student job's learning rate as the schedule's peak.
+A symmetric clip of 5 pushes answer tokens down as hard as it pushes them up;
+see the troubleshooting note on students that stop answering before using it
+with a weak student.
+
+Besides the metrics above, which cover all domains together, a multi-teacher
+run logs, for each domain:
+
+| Metric | Meaning |
+|---|---|
+| `train/<domain>/kl/k1_per_token`, `train/<domain>/kl/k3_per_token` | Reverse-KL estimates against that domain's teacher |
+| `teacher/<domain>/clipped_fraction` | Share of the domain's trained tokens outside the clip |
+| `train/<domain>/sequences`, `train/<domain>/agent_tokens` | The domain's share of the step |
+| `rollout/<domain>/*`, `test/<domain>/*` | Episode metrics for the domain's training and held-out episodes |
+| `teacher/<domain>/test/*` | The domain's teacher as the agent on its own held-out questions, at step 0 |
+
+Each line of `train_episodes.jsonl` and `eval_episodes.jsonl` also records its
+`domain`.
+
 ## Checkpoint and Evaluation
 
 The run saves a weights-only checkpoint of the student and logs its
@@ -233,7 +317,8 @@ lower its `n_gpus`, and pass `job_config=serve.json` instead of `model=` and
 - `appended tool turns do not match its chat template`: the model's chat
   template formats tool results differently from the Qwen layout this example
   appends; pick a Qwen3 or Qwen3.5-family model.
-- `teacher max_seq_len ... must exceed ...`: raise `teacher_max_seq_len=`.
+- `teacher max_seq_len ... must exceed ...`: raise `teacher_max_seq_len=`, or
+  the named domain's `max_seq_len` with `teachers=`.
 - `generate result has no 'prompt_logprobs'`: the teacher job must be a
   sampling job on a server version that passes `prompt_logprobs` through.
 - `Unknown config keys` naming `teacher_tau`: the training server does not
