@@ -1153,6 +1153,12 @@ def _train(config: Config, task: Task) -> None:
 
 
 def train(config: Config, task: Task) -> None:
+    from tinker_cookbook.utils.ml_log import configure_logging_module
+
+    # setup_logging reconfigures the same handlers once the jobs run; until then
+    # these keep each created job id in the log, so an interrupted start can be cancelled.
+    Path(config.log_path).mkdir(parents=True, exist_ok=True)
+    configure_logging_module(str(Path(config.log_path) / "logs.log"))
     if config.debug_image_tag:
         os.environ[DEBUG_OPTIONS_ENV] = "1"
         logger.info("Using debug image_tag=%s", config.debug_image_tag)

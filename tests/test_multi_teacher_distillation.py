@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import random
 import re
 from dataclasses import dataclass
@@ -647,6 +648,31 @@ def test_a_domain_too_small_for_its_share_fails_before_any_job(monkeypatch, tmp_
     with pytest.raises(ValueError, match="'a' has 2 training questions, fewer than its 3"):
         runner._train(_MultiConfig(teachers=teachers, log_path=str(tmp_path)), _two_domain_task(n_a=4, n_b=10))
     assert client.created == []
+
+
+@pytest.fixture
+def restore_root_logging():
+    root = logging.getLogger()
+    handlers, level = root.handlers[:], root.level
+    yield
+    for handler in root.handlers[:]:
+        if handler not in handlers:
+            root.removeHandler(handler)
+            handler.close()
+    root.handlers[:] = handlers
+    root.setLevel(level)
+
+
+def test_created_job_ids_reach_the_log_before_the_jobs_run(monkeypatch, tmp_path, restore_root_logging):
+    client = _RoutingClient()
+    # setup_logging (patched out here) only runs once every job is up; the ids must be logged earlier.
+    _patch_runner(monkeypatch, client)
+
+    runner.train(_MultiConfig(log_path=str(tmp_path), max_steps=1, eval_every=0), _two_domain_task())
+
+    log = (tmp_path / "logs.log").read_text()
+    for role, job_id in [("student", "student-job"), ("teacher/a", "teacher-job-0"), ("teacher/b", "teacher-job-1")]:
+        assert f"created {role} job {job_id}; waiting for workers" in log
 
 
 # --- entrypoint -------------------------------------------------------------------------
