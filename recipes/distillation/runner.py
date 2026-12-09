@@ -14,10 +14,15 @@ token's advantage. A judge (a sampling-only job, by default its own model)
 grades final answers for evaluation and for the optional task reward
 (``reward_coef``); ``teacher_tau=0`` turns the teacher off for an RL-only
 comparison.
+
+With ``teachers=`` (see ``domains.py``) the task is a multi-domain task and
+each domain's episodes are scored by that domain's own teacher job; without it,
+the run has the one teacher described by the ``teacher*`` settings.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import math
@@ -30,19 +35,24 @@ from pathlib import Path
 from typing import Any
 from typing import Protocol
 
+from recipes.distillation.domains import DomainBatcher
+from recipes.distillation.domains import TeacherRoute
+from recipes.distillation.domains import TeacherSpec
+from recipes.distillation.domains import TeacherWindowError
+from recipes.distillation.domains import domain_metrics
+from recipes.distillation.domains import episode_metrics_by_domain
+from recipes.distillation.domains import load_teacher_specs
+from recipes.distillation.domains import score_by_domain
 from recipes.distillation.episodes import ChatFormat
-from recipes.distillation.episodes import agent_teacher_logprobs
 from recipes.distillation.episodes import episode_metrics
 from recipes.distillation.episodes import judge
 from recipes.distillation.episodes import run_episodes
 from recipes.distillation.episodes import shifted_tensor
-from recipes.distillation.episodes import teacher_scoring_inputs
 from recipes.distillation.episodes import train_sequences
 from recipes.distillation.episodes import write_episodes
 from recipes.distillation.teacher import check_shared_tokenizer
 from recipes.distillation.teacher import clipped_fraction
 from recipes.distillation.teacher import reverse_kl_estimates
-from recipes.distillation.teacher import score_with_teacher
 from recipes.logging import setup_logging
 from recipes.utils import collate
 from recipes.utils import forward_backward
@@ -126,6 +136,11 @@ class Config(Protocol):
     weight_sync_bucket_size: int | None
     debug_image_tag: str | None
     log_path: str
+    # Optional, read with getattr so single-teacher configs need not declare them:
+    # teachers (a teachers file, inline JSON, or a list; see domains.TeacherSpec)
+    # and peak_lr (replaces the student body's optimizer lr as the schedule's peak).
+    teachers: Any = None
+    peak_lr: float | None = None
 
 
 class Task(Protocol):
@@ -141,6 +156,14 @@ class Task(Protocol):
     def judge_prompt(self, problem: Any, response: str) -> str: ...
 
     def judge_verdict(self, text: str) -> float: ...
+
+
+def teacher_specs(config: Config) -> list[TeacherSpec] | None:
+    """The per-domain teachers from ``teachers=``, or None for the single-teacher run."""
+    value = getattr(config, "teachers", None)
+    if value is None:
+        return None
+    return load_teacher_specs(value, search_dirs=_CONFIG_SEARCH_DIRS)
 
 
 def validate_config(config: Config) -> None:
@@ -188,6 +211,20 @@ def validate_config(config: Config) -> None:
         value = getattr(config, name)
         if value is not None and value < 1:
             raise ValueError(f"{name} must be positive or None, got {value}")
+    if config.group_size == 1 and config.reward_coef > 0:
+        logger.warning(
+            "group_size=1 centres each reward on itself, so reward_coef=%s adds nothing", config.reward_coef
+        )
+    peak_lr = getattr(config, "peak_lr", None)
+    if peak_lr is not None and not (math.isfinite(peak_lr) and peak_lr > 0):
+        raise ValueError(f"peak_lr must be a finite positive number or None, got {peak_lr}")
+    specs = teacher_specs(config)
+    if specs is not None:
+        if config.teacher_tau == 0:
+            raise ValueError("teachers= needs teacher_tau > 0")
+        for name in ("teacher_job_id", "teacher_job_config"):
+            if getattr(config, name) is not None:
+                raise ValueError(f"with teachers=, set job_id or job_config per teacher instead of {name}")
 
 
 def _with_debug(body: dict, config: Config) -> dict:
@@ -289,8 +326,42 @@ def _check_sampler_body(body: dict, role: str, source: str) -> None:
         )
 
 
+def _spec_teacher_model(config: Config, spec: TeacherSpec) -> str:
+    return spec.teacher or config.teacher
+
+
+def _spec_teacher_body(config: Config, spec: TeacherSpec) -> dict:
+    """One domain's teacher: its job file, or its catalog model as a sized sampling-only job."""
+    if spec.job_config is not None:
+        body = load_job_body(spec.job_config, search_dirs=_CONFIG_SEARCH_DIRS)
+    else:
+        body = make_config(
+            _spec_teacher_model(config, spec),
+            spec.context or config.teacher_context or config.context,
+            hardware=config.hardware,
+            inference=True,
+            overrides=_sampler_override(
+                spec.max_seq_len if spec.max_seq_len is not None else config.teacher_max_seq_len,
+                spec.gpus if spec.gpus is not None else config.teacher_gpus,
+            ),
+        )
+    _check_sampler_body(body, f"{spec.domain!r} teacher", spec.job_config or "built from the catalog")
+    if spec.external_stage_path is not None:
+        sampling = _sub_job(body, "sampling")
+        if sampling.get("source_checkpoint_info"):
+            raise ValueError(
+                f"the {spec.domain!r} teacher's job already sets source_checkpoint_info; "
+                "drop external_stage_path or the file's source_checkpoint_info"
+            )
+        sampling["source_checkpoint_info"] = {"external_stage_path": spec.external_stage_path}
+    return body
+
+
 def job_bodies(config: Config) -> dict[str, dict]:
     """Job bodies by role: ``student``, plus ``teacher`` and ``judge`` when the run creates them.
+
+    With ``teachers=``, there is one ``teacher/<domain>`` body per teacher
+    instead of ``teacher``, each built from its spec (see ``domains.TeacherSpec``).
 
     By default all come from the model catalog. The student and teacher are
     built by :func:`make_distillation_config`: the student is the training and
@@ -304,7 +375,18 @@ def job_bodies(config: Config) -> dict[str, dict]:
     used as is; only the sides not supplied as a file are built from the catalog.
     """
     bodies: dict[str, dict] = {}
-    if config.teacher_tau == 0:
+    specs = teacher_specs(config)
+    if specs is not None:
+        bodies["student"] = (
+            load_job_body(config.job_config, search_dirs=_CONFIG_SEARCH_DIRS)
+            if config.job_config is not None
+            else _student_from_catalog(config)
+        )
+        if config.job_config is not None:
+            _check_student_body(bodies["student"], config.job_config)
+        for spec in specs:
+            bodies[spec.role] = _spec_teacher_body(config, spec)
+    elif config.teacher_tau == 0:
         student = (
             load_job_body(config.job_config, search_dirs=_CONFIG_SEARCH_DIRS)
             if config.job_config is not None
@@ -381,6 +463,11 @@ def write_job_records(config: Config, bodies: dict[str, dict]) -> list[Path]:
             f"{model_slug(config.judge)}-judge.json" if config.judge else "",
         ),
     }
+    for spec in teacher_specs(config) or ():
+        targets[spec.role] = (
+            spec.job_config is None and spec.job_id is None,
+            f"{model_slug(_spec_teacher_model(config, spec))}-{spec.domain}-teacher.json",
+        )
     written: list[Path] = []
     for role, body in bodies.items():
         built, name = targets[role]
@@ -455,6 +542,81 @@ def teacher_overhead(
     return max(0, first) + max(0, per_turn) * max(0, max_turns - 1)
 
 
+@dataclasses.dataclass(frozen=True)
+class _Teacher:
+    """One teacher job, checked against the student: its domain, model, format and window."""
+
+    domain: str | None
+    role: str
+    model: str
+    fmt: ChatFormat
+    # Index of fmt among each episode's formats.
+    k: int
+    window: int
+    attach: str | None
+
+
+def _domain_tasks(task: Task, specs: list[TeacherSpec] | None) -> dict[str | None, Task]:
+    """Each domain's own task, in teacher order; ``{None: task}`` for the single-teacher run."""
+    if specs is None:
+        return {None: task}
+    domains = getattr(task, "domains", None)
+    if domains is None:
+        raise ValueError(f"teachers= needs a multi-domain task; {task.name} has no domains")
+    wanted = [spec.domain for spec in specs]
+    if sorted(domains) != sorted(wanted):
+        raise ValueError(f"the task's domains {sorted(domains)} must match the teachers' domains {sorted(wanted)}")
+    return {domain: task.task(domain) for domain in wanted}
+
+
+def _teachers(
+    config: Config,
+    bodies: dict[str, dict],
+    specs: list[TeacherSpec] | None,
+    domain_tasks: dict[str | None, Task],
+    student: ChatFormat,
+    formats: list[ChatFormat],
+    get_tokenizer: Any,
+) -> list[_Teacher]:
+    """Check every teacher against the student before any job exists, appending new chat formats to ``formats``.
+
+    Each teacher must share the student's tokenizer and append tool turns the
+    way its chat template renders them, for its own domain's tools. Teachers
+    loading the same tokenizer share one chat format.
+    """
+    if specs is None:
+        if "teacher" not in bodies:
+            return []
+        model = _sub_job(bodies["teacher"], "sampling")["model_name"]
+        fmt = ChatFormat(get_tokenizer(model))
+        check_shared_tokenizer(student.tok, fmt.tok)
+        if not fmt.check_tool_turn(domain_tasks[None].tools):
+            raise ValueError(f"{model}: appended tool turns do not match its chat template")
+        formats.append(fmt)
+        window = _window(bodies["teacher"])
+        return [_Teacher(None, "teacher", model, fmt, len(formats) - 1, window, config.teacher_job_id)]
+    teachers = []
+    index_by_tokenizer: dict[str, int] = {}
+    for spec in specs:
+        model = _sub_job(bodies[spec.role], "sampling")["model_name"]
+        where = f"the {spec.domain!r} teacher ({model})"
+        tokenizer = spec.tokenizer or model
+        if tokenizer not in index_by_tokenizer:
+            index_by_tokenizer[tokenizer] = len(formats)
+            formats.append(ChatFormat(get_tokenizer(tokenizer)))
+        k = index_by_tokenizer[tokenizer]
+        try:
+            check_shared_tokenizer(student.tok, formats[k].tok)
+        except ValueError as exc:
+            raise ValueError(f"{where}: {exc}") from None
+        if not formats[k].check_tool_turn(domain_tasks[spec.domain].tools):
+            raise ValueError(f"{where}: appended tool turns do not match its chat template")
+        teachers.append(
+            _Teacher(spec.domain, spec.role, model, formats[k], k, _window(bodies[spec.role]), spec.job_id)
+        )
+    return teachers
+
+
 def _train(config: Config, task: Task) -> None:
     from tinker_cookbook.tokenizer_utils import get_tokenizer
 
@@ -473,7 +635,7 @@ def _train(config: Config, task: Task) -> None:
         raise ValueError(
             "the student job's parallelism does not fit its GPU count: " + "; ".join(topology)
         )
-    peak_lr = float((training.get("optimizer") or {}).get("lr"))
+    peak_lr = float(getattr(config, "peak_lr", None) or (training.get("optimizer") or {}).get("lr"))
     # The student trains and samples the same model; a divergent window (possible
     # with a hand-written job_config=) would let admission pass a prompt the smaller
     # window rejects at generation, so require the two to match.
@@ -500,29 +662,31 @@ def _train(config: Config, task: Task) -> None:
             "adapter, so weight sync can copy it to the sampler"
         )
 
+    specs = teacher_specs(config)
+    domain_tasks = _domain_tasks(task, specs)
     student_model = training_sub["model_name"]
     student = ChatFormat(get_tokenizer(student_model))
-    if not student.check_tool_turn(task.tools):
-        raise ValueError(f"{student_model}: appended tool turns do not match its chat template")
-    teacher = None
-    if "teacher" in bodies:
-        teacher_model = _sub_job(bodies["teacher"], "sampling")["model_name"]
-        teacher = ChatFormat(get_tokenizer(teacher_model))
-        check_shared_tokenizer(student.tok, teacher.tok)
-        if not teacher.check_tool_turn(task.tools):
-            raise ValueError(f"{teacher_model}: appended tool turns do not match its chat template")
+    for domain_task in domain_tasks.values():
+        if not student.check_tool_turn(domain_task.tools):
+            raise ValueError(f"{student_model}: appended tool turns do not match its chat template")
+    # Every episode keeps one running copy of its conversation per chat format:
+    # the student's first, then one per distinct teacher tokenizer.
+    formats = [student]
+    teachers = _teachers(config, bodies, specs, domain_tasks, student, formats, get_tokenizer)
+    for teacher in teachers:
         logger.info(
-            "teacher %s, teacher_tau=%s, teacher_clip=%s, teacher_clip_negative=%s",
-            teacher_model,
+            "teacher %s%s, teacher_tau=%s, teacher_clip=%s, teacher_clip_negative=%s",
+            teacher.model,
+            "" if teacher.domain is None else f" for domain {teacher.domain}",
             config.teacher_tau,
             config.teacher_clip,
             config.teacher_clip_negative,
         )
-    judge_body = bodies.get("judge") or bodies.get("teacher")
+    judge_body = bodies.get("judge") or (bodies.get(teachers[0].role) if teachers else None)
     if judge_body is not None:
         judge_fmt = ChatFormat(get_tokenizer(_sub_job(judge_body, "sampling")["model_name"]))
-    elif config.judge_job_id is not None and teacher is not None:
-        judge_fmt = teacher
+    elif config.judge_job_id is not None and teachers:
+        judge_fmt = teachers[0].fmt
     else:
         raise ValueError(
             "no judge: set judge or judge_job_config (judge_job_id attaches to a job one of them describes)"
@@ -541,14 +705,34 @@ def _train(config: Config, task: Task) -> None:
         len(train_problems),
         len(problems.eval),
     )
-    teacher_window = _window(bodies["teacher"]) if teacher is not None else 0
-    if teacher is not None:
+    multi = specs is not None
+    if multi:
+        train_pools = {d: [p for p in train_problems if task.domain_of(p) == d] for d in domain_tasks}
+        eval_pools = {d: [p for p in problems.eval if task.domain_of(p) == d] for d in domain_tasks}
+        empty = [d for d, pool in train_pools.items() if not pool]
+        if empty:
+            raise ValueError(f"domains {empty} have no training questions")
+        if specs[0].weight is not None:
+            weights = {spec.domain: float(spec.weight) for spec in specs}
+        else:
+            weights = {d: float(len(pool)) for d, pool in train_pools.items()}
+    else:
+        train_pools = {None: train_problems}
+        eval_pools = {None: list(problems.eval)}
+        weights = {None: 1.0}
+    for teacher in teachers:
+        domain_problems = [*train_pools[teacher.domain], *eval_pools[teacher.domain]]
         required = max_seq_len + teacher_overhead(
-            student, teacher, task, [*train_problems, *problems.eval], config.max_turns
+            student,
+            teacher.fmt,
+            domain_tasks[teacher.domain],
+            [p.problem for p in domain_problems] if multi else domain_problems,
+            config.max_turns,
         )
-        if teacher_window <= required:
+        if teacher.window <= required:
+            owner = "teacher" if teacher.domain is None else f"{teacher.domain!r} teacher"
             raise ValueError(
-                f"teacher max_seq_len {teacher_window} must exceed {required}: the student's "
+                f"{owner} max_seq_len {teacher.window} must exceed {required}: the student's "
                 f"max_seq_len {max_seq_len} plus the longer prompt and turn headers in the "
                 "teacher's chat format, because the teacher scores whole conversations"
             )
@@ -567,6 +751,25 @@ def _train(config: Config, task: Task) -> None:
         max_seq_len=max_seq_len,
         max_prompts_per_request=config.max_prompts_per_request,
     )
+    judge_args: dict[str, Any] = dict(
+        judge_prompt=task.judge_prompt,
+        judge_verdict=task.judge_verdict,
+        max_prompts_per_request=config.max_prompts_per_request,
+    )
+    # A multi-domain task runs each problem's own tools and judge.
+    if hasattr(task, "tools_for"):
+        episode_args.update(tools_for=task.tools_for, call_tool_for=task.call_tool_for)
+    if hasattr(task, "judge_verdict_for"):
+        judge_args["judge_verdict_for"] = task.judge_verdict_for
+    if multi:
+        episode_args["domain_of"] = task.domain_of
+    # Built before any job, so a domain too small for its quota fails here.
+    batcher = DomainBatcher(train_pools, weights, config.questions_per_step, random.Random(config.seed))
+    if multi:
+        logger.info(
+            "questions per step by domain: %s",
+            ", ".join(f"{d}={q}" for d, q in batcher.quotas.items()),
+        )
     log_dir = Path(config.log_path)
     log_dir.mkdir(parents=True, exist_ok=True)
 
@@ -575,44 +778,53 @@ def _train(config: Config, task: Task) -> None:
         "student": config.job_id,
         "teacher": config.teacher_job_id,
         "judge": config.judge_job_id,
+        **{teacher.role: teacher.attach for teacher in teachers},
     }
     with running_jobs(client, bodies, attach) as job_ids:
         student_job = job_ids["student"]
-        teacher_job = job_ids.get("teacher")
+        routes = [
+            TeacherRoute(teacher.domain, job_ids[teacher.role], teacher.k, teacher.window)
+            for teacher in teachers
+        ]
+        teacher_job = routes[0].job_id if routes else None
         judge_job = job_ids.get("judge") or config.judge_job_id or teacher_job
         ml_logger = setup_logging(config, client=client, job_id=student_job)
         history: list[dict[str, float]] = []
 
         def evaluate(step: int) -> dict[str, float]:
             start = time.time()
-            agents = [("test", student_job, student)]
-            if step == 0 and teacher_job is not None and config.evaluate_teacher:
-                agents.append(("teacher/test", teacher_job, teacher))
+            agents = [("test", student_job, student, problems.eval)]
+            if step == 0 and routes and config.evaluate_teacher:
+                for teacher, route in zip(teachers, routes):
+                    if teacher.domain is None:
+                        agents.append(("teacher/test", route.job_id, teacher.fmt, problems.eval))
+                    elif eval_pools[teacher.domain]:
+                        prefix = f"teacher/{teacher.domain}/test"
+                        agents.append((prefix, route.job_id, teacher.fmt, eval_pools[teacher.domain]))
             metrics: dict[str, float] = {}
-            for prefix, job, fmt in agents:
+            for prefix, job, fmt, eval_problems in agents:
                 episodes = run_episodes(
                     client,
                     job,
                     [fmt],
-                    problems.eval,
+                    eval_problems,
                     repeats=config.eval_samples,
                     sampling=eval_sampling,
                     want_logprobs=False,
                     **episode_args,
                 )
-                judge(
-                    client,
-                    judge_job,
-                    judge_fmt,
-                    episodes,
-                    judge_prompt=task.judge_prompt,
-                    judge_verdict=task.judge_verdict,
-                    max_prompts_per_request=config.max_prompts_per_request,
-                )
+                judge(client, judge_job, judge_fmt, episodes, **judge_args)
                 metrics.update(episode_metrics(prefix, episodes))
+                if multi and prefix == "test":
+                    metrics.update(episode_metrics_by_domain(prefix, episodes))
                 name = "teacher_eval_episodes.jsonl" if prefix != "test" else "eval_episodes.jsonl"
                 write_episodes(log_dir / name, step, episodes, fmt, transcripts=3)
             metrics["time/eval"] = time.time() - start
+            teacher_accuracy = [
+                (name.removeprefix("teacher/").removesuffix("/test/correct"), value)
+                for name, value in metrics.items()
+                if name.startswith("teacher/") and name.endswith("test/correct")
+            ]
             logger.info(
                 "step %d: %s accuracy %.4f%s",
                 step,
@@ -621,17 +833,12 @@ def _train(config: Config, task: Task) -> None:
                 (
                     f", teacher {metrics['teacher/test/correct']:.4f}"
                     if "teacher/test/correct" in metrics
-                    else ""
+                    else "".join(f", {d} teacher {value:.4f}" for d, value in teacher_accuracy)
                 ),
             )
             history.append({"step": step, **metrics})
             return metrics
 
-        rng = random.Random(config.seed)
-        pool = list(train_problems)
-        rng.shuffle(pool)
-        cursor = 0
-        formats = [student] + ([teacher] if teacher is not None else [])
         for step in range(config.max_steps):
             start = time.time()
             metrics: dict[str, float] = {
@@ -641,11 +848,7 @@ def _train(config: Config, task: Task) -> None:
             if config.eval_every > 0 and step % config.eval_every == 0:
                 metrics.update(evaluate(step))
 
-            if cursor + config.questions_per_step > len(pool):
-                rng.shuffle(pool)
-                cursor = 0
-            batch = pool[cursor : cursor + config.questions_per_step]
-            cursor += config.questions_per_step
+            batch = batcher.next()
             episodes = run_episodes(
                 client,
                 student_job,
@@ -656,16 +859,10 @@ def _train(config: Config, task: Task) -> None:
                 want_logprobs=True,
                 **episode_args,
             )
-            judge(
-                client,
-                judge_job,
-                judge_fmt,
-                episodes,
-                judge_prompt=task.judge_prompt,
-                judge_verdict=task.judge_verdict,
-                max_prompts_per_request=config.max_prompts_per_request,
-            )
+            judge(client, judge_job, judge_fmt, episodes, **judge_args)
             metrics.update(episode_metrics("rollout", episodes))
+            if multi:
+                metrics.update(episode_metrics_by_domain("rollout", episodes))
             metrics["time/rollouts"] = time.time() - start
             write_episodes(log_dir / "train_episodes.jsonl", step, episodes, student, transcripts=2)
 
@@ -682,23 +879,17 @@ def _train(config: Config, task: Task) -> None:
             episodes = [e for e, _ in kept]
 
             teacher_lps = None
-            if teacher_job is not None:
+            if routes:
                 score_start = time.time()
-                prompts, rests = teacher_scoring_inputs(episodes)
-                longest = max(len(p) + len(r) for p, r in zip(prompts, rests))
-                if longest >= teacher_window:
-                    raise RuntimeError(
-                        f"step {step}: a teacher sequence of {longest} tokens does not fit the "
-                        f"teacher's max_seq_len {teacher_window}"
+                try:
+                    teacher_lps = score_by_domain(
+                        client,
+                        episodes,
+                        routes,
+                        max_prompts_per_request=config.teacher_prompts_per_request,
                     )
-                scores = score_with_teacher(
-                    client,
-                    teacher_job,
-                    prompts,
-                    rests,
-                    max_prompts_per_request=config.teacher_prompts_per_request,
-                )
-                teacher_lps = agent_teacher_logprobs(episodes, scores)
+                except TeacherWindowError as exc:
+                    raise TeacherWindowError(f"step {step}: {exc}") from None
                 student_lps = [e.logprobs for e in episodes]
                 metrics.update(
                     {
@@ -706,18 +897,29 @@ def _train(config: Config, task: Task) -> None:
                         for name, value in reverse_kl_estimates(student_lps, teacher_lps).items()
                     }
                 )
+                clip_negative = (
+                    config.teacher_clip
+                    if config.teacher_clip_negative is None
+                    else config.teacher_clip_negative
+                )
                 fraction = clipped_fraction(
                     student_lps,
                     teacher_lps,
                     clip=config.teacher_clip,
-                    clip_negative=(
-                        config.teacher_clip
-                        if config.teacher_clip_negative is None
-                        else config.teacher_clip_negative
-                    ),
+                    clip_negative=clip_negative,
                 )
                 if fraction is not None:
                     metrics["teacher/clipped_fraction"] = fraction
+                if multi:
+                    metrics.update(
+                        domain_metrics(
+                            episodes,
+                            student_lps,
+                            teacher_lps,
+                            clip=config.teacher_clip,
+                            clip_negative=clip_negative,
+                        )
+                    )
                 metrics["time/teacher_score"] = time.time() - score_start
 
             sequences, shifted = train_sequences(episodes, [a for _, a in kept], teacher_lps)
@@ -741,7 +943,7 @@ def _train(config: Config, task: Task) -> None:
                 processing=processing_block(config, global_batch_size=len(sequences)),
             )
             server = fwd_bwd_result.get("metrics") or {}
-            if teacher_job is not None:
+            if routes:
                 covered = float(server.get("teacher_term_token_count") or 0.0)
                 if covered != n_tokens:
                     raise RuntimeError(
