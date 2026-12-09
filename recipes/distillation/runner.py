@@ -22,6 +22,7 @@ the run has the one teacher described by the ``teacher*`` settings.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 import logging
@@ -80,6 +81,9 @@ CONFIGS_DIR = _EXAMPLE_DIR / "configs"
 _CONFIG_SEARCH_DIRS = (_EXAMPLE_DIR, CONFIGS_DIR)
 _OVERRIDES = _EXAMPLE_DIR / "overrides.json"
 _LR_SCHEDULES = ("constant", "cosine")
+TEACHER_LAYOUTS = ("separate", "same_job")
+# Job-level keys a teacher body can carry into the student's job; the rest are dropped.
+_SAME_JOB_TEACHER_KEYS = {"sub_job_configs", "hardware", "debug"}
 
 
 class Config(Protocol):
@@ -137,10 +141,13 @@ class Config(Protocol):
     debug_image_tag: str | None
     log_path: str
     # Optional, read with getattr so single-teacher configs need not declare them:
-    # teachers (a teachers file, inline JSON, or a list; see domains.TeacherSpec)
-    # and peak_lr (replaces the student body's optimizer lr as the schedule's peak).
+    # teachers (a teachers file, inline JSON, or a list; see domains.TeacherSpec),
+    # peak_lr (replaces the student body's optimizer lr as the schedule's peak), and
+    # teacher_layout ("separate": one job per teacher; "same_job": every teacher is a
+    # sampling sub-job of the student's job).
     teachers: Any = None
     peak_lr: float | None = None
+    teacher_layout: str = "separate"
 
 
 class Task(Protocol):
@@ -225,6 +232,24 @@ def validate_config(config: Config) -> None:
         for name in ("teacher_job_id", "teacher_job_config"):
             if getattr(config, name) is not None:
                 raise ValueError(f"with teachers=, set job_id or job_config per teacher instead of {name}")
+    layout = teacher_layout(config)
+    if layout not in TEACHER_LAYOUTS:
+        raise ValueError(f"teacher_layout must be one of {TEACHER_LAYOUTS}, got {layout!r}")
+    if layout == "same_job":
+        if config.teacher_tau == 0:
+            raise ValueError("teacher_layout=same_job needs a teacher; teacher_tau=0 runs none")
+        attached = [f"teacher_job_id={config.teacher_job_id}"] if config.teacher_job_id else []
+        attached += [f"{spec.domain}: job_id={spec.job_id}" for spec in specs or () if spec.job_id]
+        if attached:
+            raise ValueError(
+                "teacher_layout=same_job runs every teacher inside the student's job, so a teacher "
+                f"cannot attach to another job ({', '.join(attached)}); use teacher_layout=separate"
+            )
+
+
+def teacher_layout(config: Config) -> str:
+    """Where the teachers run: ``separate`` (a job each) or ``same_job`` (sub-jobs of the student's job)."""
+    return getattr(config, "teacher_layout", None) or "separate"
 
 
 def _with_debug(body: dict, config: Config) -> dict:
@@ -438,6 +463,105 @@ def job_bodies(config: Config) -> dict[str, dict]:
     return {role: _with_debug(body, config) for role, body in bodies.items()}
 
 
+def _teacher_roles(bodies: dict[str, dict]) -> list[str]:
+    return [role for role in bodies if role == "teacher" or role.startswith("teacher/")]
+
+
+def _hardware(body: dict) -> str:
+    # The service runs a job without hardware on H200.
+    return str(body.get("hardware") or "H200").upper()
+
+
+def teacher_sub_job_indices(bodies: dict[str, dict]) -> dict[str, int]:
+    """Each teacher role's sampling sub-job index in the student's job, for ``same_job``.
+
+    The student's own sampler is index 0; the teachers follow in order.
+    """
+    return {role: i + 1 for i, role in enumerate(_teacher_roles(bodies))}
+
+
+def layout_bodies(config: Config, bodies: dict[str, dict]) -> dict[str, dict]:
+    """The jobs to submit for ``bodies`` (from :func:`job_bodies`) under the teacher layout.
+
+    ``separate`` submits ``bodies`` as they are. ``same_job`` submits one
+    ``student`` job holding the student's training sub-job, the student's
+    sampling sub-job (index 0), and each teacher's sampling sub-job in teacher
+    order (see :func:`teacher_sub_job_indices`), each with its own size and
+    ``source_checkpoint_info``; the judge stays its own job. Every sub-job of a
+    job runs on the job's hardware, so a teacher asking for other hardware is
+    rejected.
+    """
+    if teacher_layout(config) != "same_job":
+        return bodies
+    roles = _teacher_roles(bodies)
+    if not roles:
+        raise ValueError("teacher_layout=same_job needs a teacher")
+    student = copy.deepcopy(bodies["student"])
+    samplers = [sub for sub in student["sub_job_configs"] if sub.get("job_type") == "sampling"]
+    if len(samplers) != 1:
+        raise ValueError(f"the student job must hold exactly one sampling sub-job, got {len(samplers)}")
+    for role in roles:
+        teacher = bodies[role]
+        if _hardware(teacher) != _hardware(student):
+            raise ValueError(
+                f"teacher_layout=same_job: the {role} job asks for {_hardware(teacher)} but the student's "
+                f"job runs on {_hardware(student)}; every sub-job of a job shares its hardware"
+            )
+        dropped = sorted(set(teacher) - _SAME_JOB_TEACHER_KEYS)
+        if dropped:
+            logger.warning("teacher_layout=same_job: the %s job's %s are not carried into the student's job", role, dropped)
+        student["sub_job_configs"].append(copy.deepcopy(_sub_job(teacher, "sampling")))
+    out = {"student": student}
+    if "judge" in bodies:
+        out["judge"] = bodies["judge"]
+    return out
+
+
+def weight_sync_targets(student_job: str, routes: Sequence[TeacherRoute]) -> list[str]:
+    """The sub-jobs a weight sync updates: the student's sampler, never a teacher's."""
+    targets = [f"{student_job}:sampling:0"]
+    teachers = {route.sub_job_id for route in routes if route.job_id == student_job}
+    if set(targets) & teachers:
+        raise RuntimeError(f"weight sync targets {targets} include a teacher's sampling sub-job")
+    return targets
+
+
+def gpu_table(bodies: dict[str, dict]) -> list[dict[str, Any]]:
+    """One row per sub-job of the submitted jobs: its job, id within the job, model, GPUs, and window."""
+    rows = []
+    for role, body in bodies.items():
+        counts: dict[str, int] = {}
+        for sub in body.get("sub_job_configs") or ():
+            job_type = sub.get("job_type")
+            index = counts.get(job_type, 0)
+            counts[job_type] = index + 1
+            settings = sub.get("training_config" if job_type == "training" else "inference_config") or {}
+            source = sub.get("source_checkpoint_info") or {}
+            rows.append(
+                {
+                    "job": role,
+                    "sub_job": f"{job_type}:{index}",
+                    "model": sub.get("model_name"),
+                    "n_gpus": int(settings.get("n_gpus") or 0),
+                    "max_seq_len": settings.get("max_seq_len"),
+                    "source": source.get("external_stage_path") or ("checkpoint" if source else "base"),
+                    "hardware": _hardware(body),
+                }
+            )
+    return rows
+
+
+def _log_gpu_table(rows: list[dict[str, Any]]) -> None:
+    lines = [
+        f"  {r['job']:<16} {r['sub_job']:<12} {r['hardware']:<5} {r['n_gpus']:>3} GPUs  "
+        f"max_seq_len {r['max_seq_len']}  {r['model']}  ({r['source']})"
+        for r in rows
+    ]
+    total = sum(r["n_gpus"] for r in rows)
+    jobs = len({r["job"] for r in rows})
+    logger.info("GPUs by sub-job (%d jobs, %d GPUs in all):\n%s", jobs, total, "\n".join(lines))
+
+
 def write_job_records(config: Config, bodies: dict[str, dict]) -> list[Path]:
     """Write the jobs this run built to ``configs/``, before submitting them.
 
@@ -467,6 +591,12 @@ def write_job_records(config: Config, bodies: dict[str, dict]) -> list[Path]:
         targets[spec.role] = (
             spec.job_config is None and spec.job_id is None,
             f"{model_slug(_spec_teacher_model(config, spec))}-{spec.domain}-teacher.json",
+        )
+    if teacher_layout(config) == "same_job":
+        # The merged job is built here even from job files, so record it unless attached.
+        targets["student"] = (
+            config.job_id is None,
+            f"{model_slug(config.student)}-{config.context}-{config.hardware.lower()}-{mode}-student-with-teachers.json",
         )
     written: list[Path] = []
     for role, body in bodies.items():
@@ -622,7 +752,12 @@ def _train(config: Config, task: Task) -> None:
 
     validate_config(config)
     bodies = job_bodies(config)
-    write_job_records(config, bodies)
+    # bodies has one body per role and drives the checks below; submitted is what
+    # the layout creates (the same, or one student job holding every teacher).
+    submitted = layout_bodies(config, bodies)
+    write_job_records(config, submitted)
+    _log_gpu_table(gpu_table(submitted))
+    same_job = submitted is not bodies
     student_body = bodies["student"]
     training_sub = _sub_job(student_body, "training")
     sampling_sub = _sub_job(student_body, "sampling")
@@ -780,29 +915,52 @@ def _train(config: Config, task: Task) -> None:
         "judge": config.judge_job_id,
         **{teacher.role: teacher.attach for teacher in teachers},
     }
-    with running_jobs(client, bodies, attach) as job_ids:
+    with running_jobs(client, submitted, attach) as job_ids:
         student_job = job_ids["student"]
-        routes = [
-            TeacherRoute(teacher.domain, job_ids[teacher.role], teacher.k, teacher.window)
-            for teacher in teachers
-        ]
-        teacher_job = routes[0].job_id if routes else None
-        judge_job = job_ids.get("judge") or config.judge_job_id or teacher_job
+        if same_job:
+            # Every generate names its sampler: the job has several, and the server
+            # rejects an unrouted request.
+            indices = teacher_sub_job_indices(bodies)
+            student_sampler: str | None = f"{student_job}:sampling:0"
+            routes = [
+                TeacherRoute(
+                    teacher.domain,
+                    student_job,
+                    teacher.k,
+                    teacher.window,
+                    sub_job_id=f"{student_job}:sampling:{indices[teacher.role]}",
+                )
+                for teacher in teachers
+            ]
+        else:
+            student_sampler = None
+            routes = [
+                TeacherRoute(teacher.domain, job_ids[teacher.role], teacher.k, teacher.window)
+                for teacher in teachers
+            ]
+        sync_targets = weight_sync_targets(student_job, routes)
+        if "judge" in job_ids or config.judge_job_id is not None or not routes:
+            judge_job, judge_sampler = job_ids.get("judge") or config.judge_job_id, None
+        else:
+            # judge=None: the first teacher judges, in its own job or sub-job.
+            judge_job, judge_sampler = routes[0].job_id, routes[0].sub_job_id
         ml_logger = setup_logging(config, client=client, job_id=student_job)
         history: list[dict[str, float]] = []
 
         def evaluate(step: int) -> dict[str, float]:
             start = time.time()
-            agents = [("test", student_job, student, problems.eval)]
+            agents = [("test", student_job, student_sampler, student, problems.eval)]
             if step == 0 and routes and config.evaluate_teacher:
                 for teacher, route in zip(teachers, routes):
                     if teacher.domain is None:
-                        agents.append(("teacher/test", route.job_id, teacher.fmt, problems.eval))
+                        agents.append(("teacher/test", route.job_id, route.sub_job_id, teacher.fmt, problems.eval))
                     elif eval_pools[teacher.domain]:
                         prefix = f"teacher/{teacher.domain}/test"
-                        agents.append((prefix, route.job_id, teacher.fmt, eval_pools[teacher.domain]))
+                        agents.append(
+                            (prefix, route.job_id, route.sub_job_id, teacher.fmt, eval_pools[teacher.domain])
+                        )
             metrics: dict[str, float] = {}
-            for prefix, job, fmt, eval_problems in agents:
+            for prefix, job, sampler, fmt, eval_problems in agents:
                 episodes = run_episodes(
                     client,
                     job,
@@ -811,9 +969,10 @@ def _train(config: Config, task: Task) -> None:
                     repeats=config.eval_samples,
                     sampling=eval_sampling,
                     want_logprobs=False,
+                    sub_job_id=sampler,
                     **episode_args,
                 )
-                judge(client, judge_job, judge_fmt, episodes, **judge_args)
+                judge(client, judge_job, judge_fmt, episodes, sub_job_id=judge_sampler, **judge_args)
                 metrics.update(episode_metrics(prefix, episodes))
                 if multi and prefix == "test":
                     metrics.update(episode_metrics_by_domain(prefix, episodes))
@@ -857,9 +1016,10 @@ def _train(config: Config, task: Task) -> None:
                 repeats=config.group_size,
                 sampling=rollout_sampling,
                 want_logprobs=True,
+                sub_job_id=student_sampler,
                 **episode_args,
             )
-            judge(client, judge_job, judge_fmt, episodes, **judge_args)
+            judge(client, judge_job, judge_fmt, episodes, sub_job_id=judge_sampler, **judge_args)
             metrics.update(episode_metrics("rollout", episodes))
             if multi:
                 metrics.update(episode_metrics_by_domain("rollout", episodes))
@@ -960,6 +1120,7 @@ def _train(config: Config, task: Task) -> None:
                 student_job,
                 weight_format="lora" if student_lora else None,
                 bucket_size=config.weight_sync_bucket_size,
+                target_sub_job_ids=sync_targets,
             )
             metrics.update(
                 {
