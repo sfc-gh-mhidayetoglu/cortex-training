@@ -292,6 +292,51 @@ run logs, for each domain:
 Each line of `train_episodes.jsonl` and `eval_episodes.jsonl` also records its
 `domain`.
 
+### Teacher layouts
+
+`teacher_layout=` chooses where the teachers run:
+
+- `separate` (the default): every teacher is its own sampling-only job, as
+  described above.
+- `same_job`: every teacher is a sampling sub-job of the student's job. The
+  job holds the student's training sub-job, the student's sampling sub-job
+  (`sampling:0`), then one sampling sub-job per teacher in `teachers=` order
+  (`sampling:1`, `sampling:2`, ...). Each teacher sub-job is built as in the
+  separate layout, from its catalog model, its `job_config` file's sampling
+  sub-job, or its `external_stage_path`, and keeps its own GPUs, window and
+  tensor parallelism.
+
+```bash
+python -m recipes.distillation.multi_teacher.train teacher_layout=same_job
+```
+
+| | `separate` | `same_job` |
+|---|---|---|
+| Jobs to create, wait for and cancel | One per teacher, plus student and judge | Student (with teachers) and judge |
+| Scheduling | Each job is placed on its own; one can wait while others idle | All teachers are placed together with the student |
+| Reuse | A teacher job can be attached with `job_id` and shared by several runs | Teachers live and die with the student's job |
+| Hardware | Per job | Shared: every teacher must ask for the student's `hardware=` |
+
+In `same_job`, every request names its sub-job: rollouts and evaluations go
+to `sampling:0`, each domain's teacher scoring and step-0 teacher evaluation
+go to that teacher's sub-job, and each weight sync updates `sampling:0` only
+(the run stops if a teacher sub-job would be a target). The judge stays a
+separate job; with `judge=None` the first teacher's sub-job (`sampling:1`)
+judges. A teacher cannot set `job_id`, and `teacher_job_id=` is rejected,
+because there is no separate teacher job to attach to. `job_id=` attaches to a
+student job that was created with this layout and the same `teachers=`. The
+run fails before creating any job if a teacher asks for other hardware, warns
+when a teacher's job file sets job-level options it cannot carry over (only
+its sampling sub-job is used), and logs a table of every sub-job's GPUs with
+the total. The merged job is written to
+`configs/<student>-<context>-<hardware>-<mode>-student-with-teachers.json`.
+
+`same_job` is untested on real Cortex jobs. In particular, it assumes a job
+can start its sampling sub-jobs from different models and checkpoints (the
+student's base model next to teachers with their own `external_stage_path`),
+and that weight syncs and their cache resets touch only the target sub-job.
+Check both on a small run before relying on it.
+
 ## Checkpoint and Evaluation
 
 The run saves a weights-only checkpoint of the student and logs its
