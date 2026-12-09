@@ -289,6 +289,28 @@ def test_the_same_job_record_is_the_merged_job(tmp_path, monkeypatch):
     assert len(record["sub_job_configs"]) == 4
 
 
+def test_the_same_job_record_is_named_after_the_student_files_model(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "CONFIGS_DIR", tmp_path / "configs")
+    student = tmp_path / "student.json"
+    student.write_text(
+        json.dumps(
+            {
+                "hardware": "H200",
+                "sub_job_configs": [
+                    {"job_type": "training", "model_name": "org/Big-MoE", "training_config": {"n_gpus": 8}},
+                    {"job_type": "sampling", "model_name": "org/Big-MoE", "inference_config": {"n_gpus": 1}},
+                ],
+            }
+        )
+    )
+    config = _SameJobConfig(job_config=str(student))
+    submitted = runner.layout_bodies(config, runner.job_bodies(config))
+
+    paths = runner.write_job_records(config, submitted)
+
+    assert "big-moe-standard-h200-full-student-with-teachers.json" in {p.name for p in paths}
+
+
 # --- end to end with a fake client ----------------------------------------------------
 
 

@@ -595,10 +595,12 @@ def write_job_records(config: Config, bodies: dict[str, dict]) -> list[Path]:
             f"{model_slug(_spec_teacher_model(config, spec))}-{spec.domain}-teacher.json",
         )
     if teacher_layout(config) == "same_job":
-        # The merged job is built here even from job files, so record it unless attached.
+        # The merged job is built here even from job files, so record it unless attached,
+        # under the model it trains (a job_config= file may name another than student=).
+        student_model = _sub_job(bodies["student"], "training").get("model_name") or config.student
         targets["student"] = (
             config.job_id is None,
-            f"{model_slug(config.student)}-{config.context}-{config.hardware.lower()}-{mode}-student-with-teachers.json",
+            f"{model_slug(student_model)}-{config.context}-{config.hardware.lower()}-{mode}-student-with-teachers.json",
         )
     written: list[Path] = []
     for role, body in bodies.items():
