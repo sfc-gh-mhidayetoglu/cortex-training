@@ -130,6 +130,40 @@ def teacher_completion_logprobs(
     return values
 
 
+def _submit_generate(
+    client: Any,
+    job_id: str,
+    prompts: Sequence[Sequence[int]],
+    sampling_params: dict,
+    max_prompts_per_request: int | None,
+) -> list[tuple[list[list[int]], str]]:
+    """Submit ``prompts`` in chunks without polling; ``(chunk, request_id)`` per request."""
+    size = max_prompts_per_request or len(prompts) or 1
+    chunks = [
+        [[int(t) for t in prompt] for prompt in prompts[start : start + size]]
+        for start in range(0, len(prompts), size)
+    ]
+    return [
+        (chunk, client.generate(job_id, prompts=chunk, sampling_params=dict(sampling_params)))
+        for chunk in chunks
+    ]
+
+
+def _collect_generate(
+    client: Any, job_id: str, submitted: Sequence[tuple[list[list[int]], str]]
+) -> list[dict]:
+    """Poll the requests from :func:`_submit_generate`; results in prompt order."""
+    results: list[dict] = []
+    for chunk, request_id in submitted:
+        chunk_results = client.poll_request(job_id, request_id)["results"]
+        if len(chunk_results) != len(chunk):
+            raise ValueError(
+                f"asked for {len(chunk)} results, got {len(chunk_results)}"
+            )
+        results.extend(chunk_results)
+    return results
+
+
 def generate_results(
     client: Any,
     job_id: str,
@@ -143,24 +177,35 @@ def generate_results(
     server's response size limit. Every chunk is submitted before any is polled,
     so the server batches them together.
     """
-    size = max_prompts_per_request or len(prompts) or 1
-    chunks = [
-        [[int(t) for t in prompt] for prompt in prompts[start : start + size]]
-        for start in range(0, len(prompts), size)
+    submitted = _submit_generate(
+        client, job_id, prompts, sampling_params, max_prompts_per_request
+    )
+    return _collect_generate(client, job_id, submitted)
+
+
+def _scoring_sequences(
+    prompts: Sequence[Sequence[int]], completions: Sequence[Sequence[int]]
+) -> list[list[int]]:
+    if len(prompts) != len(completions):
+        raise ValueError(f"{len(prompts)} prompts for {len(completions)} completions")
+    return [
+        [int(t) for t in prompt] + [int(t) for t in completion]
+        for prompt, completion in zip(prompts, completions)
     ]
-    request_ids = [
-        client.generate(job_id, prompts=chunk, sampling_params=dict(sampling_params))
-        for chunk in chunks
+
+
+def _completion_scores(
+    results: Sequence[dict],
+    full: Sequence[Sequence[int]],
+    prompts: Sequence[Sequence[int]],
+    where: str = "teacher",
+) -> list[list[float]]:
+    return [
+        teacher_completion_logprobs(
+            result, ids, len(prompt), where=f"{where} sequence {index}"
+        )
+        for index, (result, ids, prompt) in enumerate(zip(results, full, prompts))
     ]
-    results: list[dict] = []
-    for chunk, request_id in zip(chunks, request_ids):
-        chunk_results = client.poll_request(job_id, request_id)["results"]
-        if len(chunk_results) != len(chunk):
-            raise ValueError(
-                f"asked for {len(chunk)} results, got {len(chunk_results)}"
-            )
-        results.extend(chunk_results)
-    return results
 
 
 def score_with_teacher(
@@ -171,20 +216,36 @@ def score_with_teacher(
     max_prompts_per_request: int | None = None,
 ) -> list[list[float]]:
     """Teacher logprobs for each completion token, in completion order."""
-    if len(prompts) != len(completions):
-        raise ValueError(f"{len(prompts)} prompts for {len(completions)} completions")
-    full = [
-        [int(t) for t in prompt] + [int(t) for t in completion]
-        for prompt, completion in zip(prompts, completions)
-    ]
+    full = _scoring_sequences(prompts, completions)
     results = generate_results(
         client, teacher_job_id, full, TEACHER_SCORING_PARAMS, max_prompts_per_request
     )
+    return _completion_scores(results, full, prompts)
+
+
+def score_with_teachers(
+    client: Any,
+    requests: Sequence[tuple[str, Sequence[Sequence[int]], Sequence[Sequence[int]]]],
+    max_prompts_per_request: int | None = None,
+    labels: Sequence[str] | None = None,
+) -> list[list[list[float]]]:
+    """:func:`score_with_teacher` for several ``(job_id, prompts, completions)`` at once.
+
+    Every request to every teacher job is submitted before any is polled, so
+    separate teacher jobs score at the same time. Returns one score list per
+    entry of ``requests``, in order. ``labels`` name each entry in errors.
+    """
+    names = list(labels) if labels is not None else ["teacher"] * len(requests)
+    if len(names) != len(requests):
+        raise ValueError(f"{len(names)} labels for {len(requests)} teacher requests")
+    fulls = [_scoring_sequences(prompts, completions) for _, prompts, completions in requests]
+    submitted = [
+        _submit_generate(client, job_id, full, TEACHER_SCORING_PARAMS, max_prompts_per_request)
+        for (job_id, _, _), full in zip(requests, fulls)
+    ]
     return [
-        teacher_completion_logprobs(
-            result, ids, len(prompt), where=f"teacher sequence {index}"
-        )
-        for index, (result, ids, prompt) in enumerate(zip(results, full, prompts))
+        _completion_scores(_collect_generate(client, job_id, chunks), full, prompts, where=name)
+        for (job_id, prompts, _), full, chunks, name in zip(requests, fulls, submitted, names)
     ]
 
 
