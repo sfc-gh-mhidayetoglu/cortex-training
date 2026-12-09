@@ -171,6 +171,7 @@ def run_episodes(
     tools_for: Callable[[Any], list] | None = None,
     call_tool_for: Callable[[Any, str, dict], str] | None = None,
     domain_of: Callable[[Any], str | None] | None = None,
+    sub_job_id: str | None = None,
 ) -> list[Episode]:
     """Play ``repeats`` episodes per problem with ``formats[0]``'s model as the agent.
 
@@ -178,7 +179,8 @@ def run_episodes(
     for every episode still running, then runs the tool calls it produced.
     ``tools_for`` and ``call_tool_for`` replace ``tools`` and ``call_tool`` per
     problem, so problems from tasks with different tools share one loop, and
-    ``domain_of`` records each episode's domain.
+    ``domain_of`` records each episode's domain. ``sub_job_id`` names the
+    agent's sampling sub-job when ``job_id`` has several.
     """
     episodes = [
         Episode(
@@ -205,7 +207,7 @@ def run_episodes(
         if want_logprobs:
             params["logprobs"] = 0
         results = generate_results(
-            client, job_id, [e.ids[0] for e in active], params, max_prompts_per_request
+            client, job_id, [e.ids[0] for e in active], params, max_prompts_per_request, sub_job_id
         )
         for e, result in zip(active, results):
             tokens = [int(t) for t in result.get("token_ids") or []]
@@ -324,10 +326,12 @@ def judge(
     judge_verdict: Callable[[str], float],
     max_prompts_per_request: int | None = None,
     judge_verdict_for: Callable[[Any, str], float] | None = None,
+    sub_job_id: str | None = None,
 ) -> None:
     """Grade every episode that ended with a final answer; the rest score 0.
 
-    ``judge_verdict_for(problem, text)`` replaces ``judge_verdict`` per problem.
+    ``judge_verdict_for(problem, text)`` replaces ``judge_verdict`` per problem,
+    and ``sub_job_id`` names the judge's sampling sub-job when ``job_id`` has several.
     """
     for e in episodes:
         e.reward = 0.0
@@ -339,7 +343,7 @@ def judge(
         for e in answered
     ]
     params = {"stop_token_ids": fmt.stop_ids, **JUDGE_PARAMS}
-    results = generate_results(client, job_id, prompts, params, max_prompts_per_request)
+    results = generate_results(client, job_id, prompts, params, max_prompts_per_request, sub_job_id)
     for e, result in zip(answered, results):
         tokens = [int(t) for t in result.get("token_ids") or []]
         text = fmt.tok.decode(tokens, skip_special_tokens=True)

@@ -376,13 +376,16 @@ class TeacherRoute:
     """Where one domain's episodes are scored.
 
     ``k`` is the index of the teacher's chat format among each episode's
-    formats, and ``window`` the teacher job's ``max_seq_len``.
+    formats, and ``window`` the teacher's ``max_seq_len``. ``sub_job_id`` names
+    the teacher's sampling sub-job when ``job_id`` holds several (the student's
+    job, with every teacher inside it); None for a teacher in its own job.
     """
 
     domain: str | None
     job_id: str
     k: int
     window: int
+    sub_job_id: str | None = None
 
     @property
     def label(self) -> str:
@@ -425,7 +428,11 @@ def score_by_domain(
         requests.append((route.job_id, prompts, rests))
         active.append((route, indices, group))
     results = score_with_teachers(
-        client, requests, max_prompts_per_request, labels=[route.label for route, _, _ in active]
+        client,
+        requests,
+        max_prompts_per_request,
+        labels=[route.label for route, _, _ in active],
+        sub_job_ids=[route.sub_job_id for route, _, _ in active],
     )
     out: list[list[float]] = [[] for _ in episodes]
     for (route, indices, group), scores in zip(active, results):
