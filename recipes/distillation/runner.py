@@ -13,7 +13,10 @@ which adds ``teacher_tau * clamp(log p_teacher - log p_student)`` to every
 token's advantage. A judge (a sampling-only job, by default its own model)
 grades final answers for evaluation and for the optional task reward
 (``reward_coef``); ``teacher_tau=0`` turns the teacher off for an RL-only
-comparison.
+comparison. ``trust_region=True`` (or the individual controls in
+:func:`loss_controls`) switches the loss to CISPO: each token's gradient is
+weighted by its importance ratio against the student's sampler, with the
+server's one-sided trust region and squared log-ratio penalty.
 
 With ``teachers=`` (see ``domains.py``) the task is a multi-domain task and
 each domain's episodes are scored by that domain's own teacher job; without it,
@@ -48,6 +51,7 @@ from recipes.distillation.episodes import ChatFormat
 from recipes.distillation.episodes import episode_metrics
 from recipes.distillation.episodes import judge
 from recipes.distillation.episodes import run_episodes
+from recipes.distillation.episodes import shifted_rows
 from recipes.distillation.episodes import shifted_tensor
 from recipes.distillation.episodes import train_sequences
 from recipes.distillation.episodes import write_episodes
@@ -82,6 +86,15 @@ _CONFIG_SEARCH_DIRS = (_EXAMPLE_DIR, CONFIGS_DIR)
 _OVERRIDES = _EXAMPLE_DIR / "overrides.json"
 _LR_SCHEDULES = ("constant", "cosine")
 TEACHER_LAYOUTS = ("separate", "same_job")
+# trust_region=True: prime-rl's ref_kl importance-ratio cap and one-sided trust region,
+# and MOPD's squared log-ratio term. Each is also a config field that overrides its default.
+TRUST_REGION_DEFAULTS = {
+    "is_weight_clip_max": 1e4,
+    "prob_diff_mask_max_neg": 0.2,
+    "log_ratio_sq_coef": 1e-3,
+}
+# The grpo loss's ratio controls among them: the server reports ratio metrics when one is set.
+_RATIO_CONTROLS = ("prob_diff_mask_max_neg", "log_ratio_sq_coef")
 # Job-level keys a teacher body can carry into the student's job; the rest are dropped.
 _SAME_JOB_TEACHER_KEYS = {"sub_job_configs", "hardware", "debug"}
 
@@ -145,10 +158,16 @@ class Config(Protocol):
     # peak_lr (replaces the student body's optimizer lr as the schedule's peak), and
     # teacher_layout ("separate": one job per teacher; "same_job": every teacher is a
     # sampling sub-job of the student's job). A config without teacher_layout runs
-    # "separate"; the multi-teacher entrypoint defaults to "same_job".
+    # "separate"; the multi-teacher entrypoint defaults to "same_job". The CISPO
+    # controls (see loss_controls) are optional too and default to off.
     teachers: Any = None
     peak_lr: float | None = None
     teacher_layout: str = "separate"
+    trust_region: bool = False
+    use_cispo_loss: bool | None = None
+    is_weight_clip_max: float | None = None
+    prob_diff_mask_max_neg: float | None = None
+    log_ratio_sq_coef: float | None = None
 
 
 class Task(Protocol):
@@ -174,7 +193,85 @@ def teacher_specs(config: Config) -> list[TeacherSpec] | None:
     return load_teacher_specs(value, search_dirs=_CONFIG_SEARCH_DIRS)
 
 
+def loss_controls(config: Config) -> dict[str, Any]:
+    """The CISPO keys this run adds to the ``grpo`` processing config; empty leaves the loss unchanged.
+
+    ``trust_region=True`` turns on :data:`TRUST_REGION_DEFAULTS`, and a field set
+    on the config replaces its default. Any control turns on ``use_cispo_loss``,
+    which weights each token's policy gradient by its importance ratio against
+    the student's sampler, capped at ``is_weight_clip_max``.
+    """
+    trust_region = getattr(config, "trust_region", False)
+    if not isinstance(trust_region, bool):
+        raise ValueError(f"trust_region must be true or false, got {trust_region!r}")
+    use_cispo = getattr(config, "use_cispo_loss", None)
+    if use_cispo is not None and not isinstance(use_cispo, bool):
+        raise ValueError(f"use_cispo_loss must be true, false or None, got {use_cispo!r}")
+    values = {name: getattr(config, name, None) for name in TRUST_REGION_DEFAULTS}
+    if trust_region:
+        values = {name: TRUST_REGION_DEFAULTS[name] if value is None else value for name, value in values.items()}
+    active = {name: value for name, value in values.items() if value is not None}
+    for name, value in active.items():
+        positive = name == "is_weight_clip_max"
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value < 0
+            or (positive and value == 0)
+        ):
+            kind = "positive" if positive else "non-negative"
+            raise ValueError(f"{name} must be a finite {kind} number or None, got {value!r}")
+    if use_cispo is False:
+        if active:
+            raise ValueError(
+                f"{', '.join(sorted(active))} need use_cispo_loss; drop use_cispo_loss=False"
+                + (" or trust_region" if trust_region else "")
+            )
+        return {}
+    if not (use_cispo or active):
+        return {}
+    return {"use_cispo_loss": True, **{name: float(value) for name, value in active.items()}}
+
+
+def ratio_metrics(controls: dict[str, Any], server: dict[str, Any]) -> dict[str, float]:
+    """Readable ratios of the server's ratio-control metrics, when a ratio control is active.
+
+    ``ratio/dropped_fraction`` is the share of policy tokens the masks drop,
+    ``ratio/kept_k3_per_token`` the mean ``exp(d) - 1 - d`` over the kept tokens
+    (``d`` the trainer minus the sampler log probability), and
+    ``ratio/<pos|neg>_kept_mass_fraction`` the share of each advantage sign's
+    mass that survives the masks.
+    """
+    if not any(name in controls for name in _RATIO_CONTROLS):
+        return {}
+    if "ratio_trainable_token_count" not in server:
+        raise RuntimeError(
+            "the server returned no ratio metrics for the active ratio controls "
+            f"{[name for name in _RATIO_CONTROLS if name in controls]}; stopped before the optimizer step"
+        )
+    metrics: dict[str, float] = {}
+    trainable = float(server["ratio_trainable_token_count"])
+    dropped = float(server.get("ratio_mask_dropped_token_count") or 0.0)
+    if trainable > 0:
+        metrics["ratio/dropped_fraction"] = dropped / trainable
+    if trainable > dropped and "ratio_mask_kept_k3_sum" in server:
+        metrics["ratio/kept_k3_per_token"] = float(server["ratio_mask_kept_k3_sum"]) / (trainable - dropped)
+    for sign in ("pos", "neg"):
+        pre = float(server.get(f"ratio_mask_{sign}_pre_mass_sum") or 0.0)
+        if pre > 0:
+            kept = float(server.get(f"ratio_mask_{sign}_kept_mass_sum") or 0.0)
+            metrics[f"ratio/{sign}_kept_mass_fraction"] = kept / pre
+    return metrics
+
+
 def validate_config(config: Config) -> None:
+    if loss_controls(config) and (config.temperature != 1.0 or config.top_p != 1.0):
+        raise ValueError(
+            "the CISPO importance ratio compares the trainer's log probabilities with the sampler's, "
+            f"which match only for untempered, untruncated rollouts; got temperature={config.temperature} "
+            f"and top_p={config.top_p}, set both to 1"
+        )
     if not math.isfinite(config.teacher_tau) or config.teacher_tau < 0:
         raise ValueError(
             f"teacher_tau must be a finite non-negative number, got {config.teacher_tau}"
@@ -655,6 +752,7 @@ def processing_block(config: Config, global_batch_size: int) -> dict:
         loss_config["teacher_clip"] = config.teacher_clip
         if config.teacher_clip_negative is not None:
             loss_config["teacher_clip_negative"] = config.teacher_clip_negative
+    loss_config.update(loss_controls(config))
     return {"loss_fn": "grpo", "post": ["compute_logprobs"], "config": loss_config}
 
 
@@ -849,6 +947,12 @@ def _train(config: Config, task: Task) -> None:
             config.teacher_tau,
             config.teacher_clip,
             config.teacher_clip_negative,
+        )
+    controls = loss_controls(config)
+    if controls:
+        logger.info(
+            "CISPO loss against the student's sampler: %s",
+            ", ".join(f"{name}={value}" for name, value in controls.items()),
         )
     judge_body = bodies.get("judge") or (bodies.get(teachers[0].role) if teachers else None)
     if judge_body is not None:
@@ -1125,6 +1229,10 @@ def _train(config: Config, task: Task) -> None:
             n_tokens = sum(e.agent_tokens for e in episodes)
             if shifted is not None:
                 context["teacher_log_probs_shifted"] = shifted_tensor(shifted, context["loss_mask"])
+            if controls:
+                # The importance ratio's denominator: the sampler's log-prob of each trained token.
+                sampler_rows = shifted_rows(episodes, [e.logprobs for e in episodes], "sampler log-probs")
+                context["old_log_probs_shifted"] = shifted_tensor(sampler_rows, context["loss_mask"])
 
             learning_rate = lr_at(step, peak_lr, config, config.max_steps)
             train_start = time.time()
@@ -1143,6 +1251,10 @@ def _train(config: Config, task: Task) -> None:
                         f"step {step}: the teacher term covered {covered} tokens, "
                         f"expected {n_tokens}; stopped before the optimizer step"
                     )
+            try:
+                metrics.update(ratio_metrics(controls, server))
+            except RuntimeError as exc:
+                raise RuntimeError(f"step {step}: {exc}") from None
             step_result = optimizer_step(client, student_job, learning_rate=learning_rate)
             metrics.update(server)
             metrics.update(step_result.get("metrics") or {})

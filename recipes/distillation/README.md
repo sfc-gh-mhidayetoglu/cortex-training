@@ -62,8 +62,10 @@ student's model family. Before it creates any job, the example checks this,
 checks that the tool turns it appends match each model's chat template, and
 checks that the teacher's window fits the longest conversation it will score.
 It also checks every teacher score, and checks that the server's teacher term
-covered exactly the scored tokens. Updates are fully on-policy: no
-`old_log_probs_shifted` is sent, so `eps_clip` has no effect.
+covered exactly the scored tokens. Updates are fully on-policy: by default no
+`old_log_probs_shifted` is sent, so `eps_clip` has no effect; with
+`trust_region=true` (see [Trust region](#trust-region)) the student's sampler
+log probabilities are sent for the CISPO importance ratio.
 
 ## Run
 
@@ -203,10 +205,68 @@ ended, with a few full transcripts per step.
 | `lr_schedule=` | `cosine` | Decays to `min_lr_ratio` of the peak after `warmup_steps` (default 2) |
 | `teacher_clip=`, `teacher_clip_negative=` | 3, 1 | Limit how hard any one token is pushed up and down |
 | `teacher_tau=` | 1 | Weight of the teacher term |
+| `trust_region=` | `false` | CISPO loss with a one-sided trust region and a squared log-ratio penalty against the student's sampler; see [Trust region](#trust-region) |
+| `use_cispo_loss=`, `is_weight_clip_max=`, `prob_diff_mask_max_neg=`, `log_ratio_sq_coef=` | unset | Set one CISPO control, or replace one of the `trust_region` values |
 | `reward_coef=` | 0 | Adds a group-centred judge reward. `teacher_tau=0 reward_coef=1` runs plain GRPO on that reward with no teacher job |
 | `eval_every=`, `n_eval=`, `eval_samples=` | 5, 100, 2 | Held-out evaluation. Evaluation does not change training |
 | `max_prompts_per_request=`, `teacher_prompts_per_request=` | 32, 8 | Split generate and teacher-scoring requests into chunks |
 | `wandb_project=`, `sf_tracking=` | off | [Experiment tracking](../../docs/guides/operations/wandb.md) |
+
+## Trust region
+
+By default the student trains on the plain `grpo` policy gradient, and each
+token's advantage carries the teacher term. `trust_region=true` switches both
+examples to the loss of multi-teacher on-policy distillation (MOPD) papers and
+prime-rl's `ref_kl` loss, using the `grpo` loss's
+[ratio controls for the CISPO loss](../../docs/reference/rest-api.md#ratio-controls-for-the-cispo-loss):
+
+| Key in `processing.config` | `trust_region=true` | Effect |
+|---|---|---|
+| `use_cispo_loss` | `true` | Weights each token's gradient by its importance ratio `r = p_student / p_sampler`, detached and capped: `-min(r, is_weight_clip_max) * A * log p_student` |
+| `is_weight_clip_max` | `1e4` | The cap on `r`, as in prime-rl's `ref_kl` loss |
+| `prob_diff_mask_max_neg` | `0.2` | One-sided trust region: drops tokens with a negative advantage whose probability fell more than 0.2 below the sampler's |
+| `log_ratio_sq_coef` | `1e-3` | Adds `1e-3 * (log p_student - log p_sampler)^2` over every trained token, MOPD's penalty on drift from the sampler |
+
+`A` is the token's advantage: the teacher term
+`teacher_tau * clamp(log p_teacher - log p_student, -teacher_clip_negative, teacher_clip)`,
+plus the judge reward with `reward_coef`. Each step trains once on the
+episodes the student just sampled, so `r` departs from 1 only by the
+difference between the trainer's and the sampler's numerics; the trust region
+and the penalty keep that difference from steering the update. prime-rl drops a
+token whose probability fell by more than 0.2 whatever its advantage; the
+server's mask drops it only when its advantage, teacher term included, is
+negative, so a token the teacher prefers is kept.
+
+Setting `is_weight_clip_max=`, `prob_diff_mask_max_neg=` or `log_ratio_sq_coef=`
+replaces that value; without `trust_region` each one turns on
+`use_cispo_loss` alone, and `use_cispo_loss=true` with no other key runs CISPO
+with the server's default cap. With any of them, every training request also
+carries the student's sampler log probabilities in
+`context["old_log_probs_shifted"]`, aligned like the teacher's, and the run
+requires `temperature=1` and `top_p=1`, because a tempered or truncated
+sampler's log probabilities are not comparable with the trainer's. Values must
+be finite, and non-negative (`is_weight_clip_max` positive).
+`use_cispo_loss=false` together with another control is rejected.
+
+When `prob_diff_mask_max_neg` or `log_ratio_sq_coef` is set, the server returns
+its ratio metrics (`ratio_trainable_token_count`,
+`ratio_mask_dropped_token_count`, `ratio_mask_kept_k3_sum`, and the mass
+sums), and the run logs them with:
+
+| Metric | Meaning |
+|---|---|
+| `ratio/dropped_fraction` | Share of trained tokens the trust region drops |
+| `ratio/kept_k3_per_token` | Mean `exp(d) - 1 - d` over the kept tokens, `d` being the trainer's minus the sampler's log probability |
+| `ratio/pos_kept_mass_fraction`, `ratio/neg_kept_mass_fraction` | Share of the positive and negative advantage mass the trust region keeps |
+
+A server that returns no ratio metrics stops the run before the optimizer step,
+like a teacher term that covered the wrong tokens.
+
+```bash
+python -m recipes.distillation.multi_teacher.train \
+  group_size=1 reward_coef=0 teacher_clip=5 teacher_clip_negative=5 \
+  lr_schedule=constant warmup_steps=0 peak_lr=2e-6 trust_region=true
+```
 
 ## Multiple teachers
 
@@ -293,7 +353,8 @@ python -m recipes.distillation.multi_teacher.train \
 ```
 
 `peak_lr=` replaces the student job's learning rate as the schedule's peak.
-A symmetric clip of 5 pushes answer tokens down as hard as it pushes them up;
+Add `trust_region=true` for their importance ratio, trust region and drift
+penalty (see [Trust region](#trust-region)). A symmetric clip of 5 pushes answer tokens down as hard as it pushes them up;
 see the troubleshooting note on students that stop answering before using it
 with a weak student.
 

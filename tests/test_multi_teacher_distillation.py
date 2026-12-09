@@ -783,6 +783,34 @@ def test_entrypoint_splits_wiki_search_across_the_example_teachers(monkeypatch):
     assert {_sub(bodies[f"teacher/{d}"], "sampling")["model_name"] for d in task.domains} == {"Qwen/Qwen3.8-27B"}
 
 
+def test_the_entrypoint_exposes_the_trust_region(monkeypatch):
+    pytest.importorskip("chz")
+    from recipes.distillation.multi_teacher import train as entry
+
+    assert runner.loss_controls(entry.Config(config="unused")) == {}
+    config = entry.Config(
+        config="unused",
+        trust_region=True,
+        prob_diff_mask_max_neg=0.3,
+        teacher_clip=5.0,
+        teacher_clip_negative=5.0,
+    )
+    runner.validate_config(config)
+
+    loss = runner.processing_block(config, global_batch_size=32)["config"]
+    assert {key: loss[key] for key in ("teacher_tau", "teacher_clip", "teacher_clip_negative")} == {
+        "teacher_tau": 1.0,
+        "teacher_clip": 5.0,
+        "teacher_clip_negative": 5.0,
+    }
+    assert {key: loss[key] for key in runner.TRUST_REGION_DEFAULTS} == {
+        "is_weight_clip_max": 1e4,
+        "prob_diff_mask_max_neg": 0.3,
+        "log_ratio_sq_coef": 1e-3,
+    }
+    assert loss["use_cispo_loss"] is True
+
+
 def test_domain_tasks_give_each_teacher_its_own_task_and_split_shared_ones(monkeypatch):
     pytest.importorskip("chz")
     from recipes.distillation.multi_teacher import train as entry

@@ -73,6 +73,14 @@ class Config:
     teacher_clip: float = 3.0
     teacher_clip_negative: float | None = 1.0
     reward_coef: float = 0.0
+    # CISPO loss against the student's sampler (off by default). trust_region=True turns on
+    # is_weight_clip_max=1e4, prob_diff_mask_max_neg=0.2 and log_ratio_sq_coef=1e-3; a value
+    # set here replaces its default, and any value set turns on use_cispo_loss.
+    trust_region: bool = False
+    use_cispo_loss: bool | None = None
+    is_weight_clip_max: float | None = None
+    prob_diff_mask_max_neg: float | None = None
+    log_ratio_sq_coef: float | None = None
     eps_clip: float = 0.2
     loss_agg_mode: str = "token-mean"
     entropy_coeff: float = 0.0

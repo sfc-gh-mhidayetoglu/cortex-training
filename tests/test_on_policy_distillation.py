@@ -873,6 +873,165 @@ def test_end_to_end_with_a_fake_client(monkeypatch, tmp_path):
     assert len(rows) == 8 and "<tool_response>" in rows[0]["transcript"]
 
 
+# --- CISPO loss controls ----------------------------------------------------------
+
+_CISPO_KEYS = {"use_cispo_loss", "is_weight_clip_max", "prob_diff_mask_max_neg", "log_ratio_sq_coef"}
+
+
+@dataclass
+class _CispoConfig(_Config):
+    trust_region: bool = False
+    use_cispo_loss: bool | None = None
+    is_weight_clip_max: float | None = None
+    prob_diff_mask_max_neg: float | None = None
+    log_ratio_sq_coef: float | None = None
+
+
+@dataclass
+class _RatioClient(_FakeClient):
+    """Reports the server's ratio metrics whenever a ratio control is active."""
+
+    def forward_backward(self, job_id, payload):
+        request_id = super().forward_backward(job_id, payload)
+        frame = self.frames[-1]
+        config = frame["processing"]["config"]
+        if "prob_diff_mask_max_neg" in config or "log_ratio_sq_coef" in config:
+            tokens = float(frame["context"]["loss_mask"].sum().item())
+            self._requests[request_id]["metrics"].update(
+                {
+                    "ratio_trainable_token_count": tokens,
+                    "ratio_mask_dropped_token_count": 2.0,
+                    "ratio_mask_kept_k3_sum": 0.01 * (tokens - 2.0),
+                    "ratio_mask_pos_pre_mass_sum": 2.0,
+                    "ratio_mask_pos_kept_mass_sum": 2.0,
+                    "ratio_mask_neg_pre_mass_sum": 4.0,
+                    "ratio_mask_neg_kept_mass_sum": 3.0,
+                }
+            )
+        return request_id
+
+
+def test_the_loss_is_unchanged_without_cispo_controls():
+    block = runner.processing_block(_CispoConfig(), global_batch_size=4)
+
+    assert not _CISPO_KEYS & set(block["config"])
+    assert block == runner.processing_block(_Config(), global_batch_size=4)
+    assert runner.loss_controls(_Config()) == {}
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        (
+            {"trust_region": True},
+            {"use_cispo_loss": True, "is_weight_clip_max": 1e4, "prob_diff_mask_max_neg": 0.2, "log_ratio_sq_coef": 1e-3},
+        ),
+        (
+            {"trust_region": True, "prob_diff_mask_max_neg": 0.1, "is_weight_clip_max": 5},
+            {"use_cispo_loss": True, "is_weight_clip_max": 5.0, "prob_diff_mask_max_neg": 0.1, "log_ratio_sq_coef": 1e-3},
+        ),
+        ({"use_cispo_loss": True}, {"use_cispo_loss": True}),
+        ({"is_weight_clip_max": 3.0}, {"use_cispo_loss": True, "is_weight_clip_max": 3.0}),
+        ({"log_ratio_sq_coef": 0.0}, {"use_cispo_loss": True, "log_ratio_sq_coef": 0.0}),
+    ],
+)
+def test_cispo_controls_reach_the_grpo_processing_config(overrides, expected):
+    config = _CispoConfig(**overrides)
+
+    runner.validate_config(config)
+    block = runner.processing_block(config, global_batch_size=4)
+
+    assert {key: value for key, value in block["config"].items() if key in _CISPO_KEYS} == expected
+    assert (block["loss_fn"], block["config"]["teacher_clip"], block["config"]["teacher_clip_negative"]) == (
+        "grpo",
+        3.0,
+        1.0,
+    )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"prob_diff_mask_max_neg": -0.1}, "prob_diff_mask_max_neg must be a finite non-negative number"),
+        ({"log_ratio_sq_coef": math.inf}, "log_ratio_sq_coef must be a finite non-negative number"),
+        ({"is_weight_clip_max": 0.0}, "is_weight_clip_max must be a finite positive number"),
+        ({"is_weight_clip_max": math.nan}, "is_weight_clip_max must be a finite positive number"),
+        ({"prob_diff_mask_max_neg": True}, "prob_diff_mask_max_neg must be a finite"),
+        ({"trust_region": "yes"}, "trust_region must be true or false"),
+        ({"use_cispo_loss": 1}, "use_cispo_loss must be true, false or None"),
+        ({"trust_region": True, "use_cispo_loss": False}, "need use_cispo_loss; drop use_cispo_loss=False or trust_region"),
+        ({"log_ratio_sq_coef": 1e-3, "use_cispo_loss": False}, r"log_ratio_sq_coef need use_cispo_loss"),
+        ({"trust_region": True, "temperature": 0.7}, "temperature=0.7"),
+        ({"use_cispo_loss": True, "top_p": 0.9}, "top_p=0.9"),
+    ],
+)
+def test_unusable_cispo_controls_are_rejected(overrides, message):
+    with pytest.raises(ValueError, match=message):
+        runner.validate_config(_CispoConfig(**overrides))
+
+
+def test_the_trust_region_sends_the_sampler_log_probs_and_logs_the_ratio_metrics(monkeypatch, tmp_path):
+    client = _RatioClient()
+    logged = _patch_runner(monkeypatch, client)
+
+    runner._train(_CispoConfig(trust_region=True, log_path=str(tmp_path)), _Task())
+
+    assert len(client.frames) == 2 and client.steps == ["student-job", "student-job"]
+    for frame in client.frames:
+        config = frame["processing"]["config"]
+        assert {key: config[key] for key in _CISPO_KEYS} == {
+            "use_cispo_loss": True,
+            "is_weight_clip_max": 1e4,
+            "prob_diff_mask_max_neg": 0.2,
+            "log_ratio_sq_coef": 1e-3,
+        }
+        mask = frame["context"]["loss_mask"] > 0
+        old = frame["context"]["old_log_probs_shifted"]
+        # The fake sampler gives every sampled token logprob -0.5, at the same positions as the teacher's scores.
+        assert old.shape == mask.shape
+        assert torch.equal(old != 0, mask) and torch.all(old[mask] == -0.5)
+        assert torch.equal(old != 0, frame["context"]["teacher_log_probs_shifted"] != 0)
+    trained = [metrics for _, metrics in logged if "train/agent_tokens" in metrics]
+    assert len(trained) == 2
+    for metrics in trained:
+        tokens = metrics["ratio_trainable_token_count"]
+        assert tokens == metrics["train/agent_tokens"]
+        assert metrics["ratio/dropped_fraction"] == pytest.approx(2.0 / tokens)
+        assert metrics["ratio/kept_k3_per_token"] == pytest.approx(0.01)
+        assert (metrics["ratio/pos_kept_mass_fraction"], metrics["ratio/neg_kept_mass_fraction"]) == (1.0, 0.75)
+
+
+def test_the_default_loss_sends_no_sampler_log_probs(monkeypatch, tmp_path):
+    client = _RatioClient()
+    logged = _patch_runner(monkeypatch, client)
+
+    runner._train(_CispoConfig(log_path=str(tmp_path)), _Task())
+
+    assert client.frames and all("old_log_probs_shifted" not in frame["context"] for frame in client.frames)
+    assert not [key for _, metrics in logged for key in metrics if key.startswith("ratio")]
+
+
+def test_cispo_without_a_ratio_control_needs_no_ratio_metrics(monkeypatch, tmp_path):
+    client = _FakeClient()
+    _patch_runner(monkeypatch, client)
+
+    runner._train(_CispoConfig(use_cispo_loss=True, is_weight_clip_max=2.0, log_path=str(tmp_path)), _Task())
+
+    assert client.steps == ["student-job", "student-job"]
+    assert all("old_log_probs_shifted" in frame["context"] for frame in client.frames)
+
+
+def test_missing_ratio_metrics_stop_before_the_optimizer_step(monkeypatch, tmp_path):
+    client = _FakeClient()
+    _patch_runner(monkeypatch, client)
+
+    with pytest.raises(RuntimeError, match="step 0: the server returned no ratio metrics"):
+        runner._train(_CispoConfig(trust_region=True, log_path=str(tmp_path)), _Task())
+
+    assert len(client.frames) == 1 and client.steps == []
+    assert sorted(client.cancelled) == ["judge-job", "student-job", "teacher-job"]
+
+
 def test_token_count_mismatch_stops_before_the_optimizer_step(monkeypatch, tmp_path):
     client = _FakeClient(token_count_shortfall=1)
     _patch_runner(monkeypatch, client)
@@ -975,3 +1134,11 @@ def test_entrypoint_runs_the_wiki_search_task(monkeypatch):
     )
     assert (config.student_max_seq_len, config.teacher_max_seq_len, config.teacher_gpus) == (16384, 20480, 2)
     assert runner.job_bodies(config)["student"]["sub_job_configs"][0]["model_name"] == "Qwen/Qwen3.5-4B"
+    # The CISPO controls are off by default, and trust_region turns on the recipe's values.
+    assert runner.loss_controls(config) == {}
+    assert runner.loss_controls(entry.Config(config="unused", trust_region=True, log_ratio_sq_coef=0.0)) == {
+        "use_cispo_loss": True,
+        "is_weight_clip_max": 1e4,
+        "prob_diff_mask_max_neg": 0.2,
+        "log_ratio_sq_coef": 0.0,
+    }

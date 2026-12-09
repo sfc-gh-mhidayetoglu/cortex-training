@@ -284,28 +284,39 @@ def train_sequences(
     so the teacher's logprob of agent token ``t`` lands at ``t - 1``.
     """
     sequences: list[TrainSequence] = []
-    shifted: list[list[float]] | None = [] if teacher_agent_lps is not None else None
-    for i, (e, advantage) in enumerate(zip(episodes, advantages)):
-        if teacher_agent_lps is not None and len(teacher_agent_lps[i]) != e.agent_tokens:
-            raise ValueError(
-                f"episode {i}: {len(teacher_agent_lps[i])} teacher scores for "
-                f"{e.agent_tokens} agent tokens"
-            )
+    for e, advantage in zip(episodes, advantages):
         last_start, last_len = e.spans[0][-1]
         ids = e.ids[0][: last_start + last_len]
         mask = [0.0] * len(ids)
-        row = [0.0] * len(ids)
-        k = 0
         for start, n in e.spans[0]:
             for j in range(n):
                 mask[start - 1 + j] = 1.0
-                if teacher_agent_lps is not None:
-                    row[start - 1 + j] = float(teacher_agent_lps[i][k + j])
-            k += n
         sequences.append(TrainSequence(input_ids=ids, loss_mask=mask, advantage=advantage))
-        if shifted is not None:
-            shifted.append(row)
+    shifted = shifted_rows(episodes, teacher_agent_lps, "teacher scores") if teacher_agent_lps is not None else None
     return sequences, shifted
+
+
+def shifted_rows(
+    episodes: Sequence[Episode], agent_values: Sequence[Sequence[float]], what: str = "values"
+) -> list[list[float]]:
+    """Each episode's per-agent-token values on the prediction-aligned positions, 0 elsewhere.
+
+    Position ``p`` predicts token ``p + 1``, so the value of agent token ``t``
+    lands at ``t - 1``; each row ends with the episode's last agent token.
+    """
+    rows = []
+    for i, (e, values) in enumerate(zip(episodes, agent_values)):
+        if len(values) != e.agent_tokens:
+            raise ValueError(f"episode {i}: {len(values)} {what} for {e.agent_tokens} agent tokens")
+        last_start, last_len = e.spans[0][-1]
+        row = [0.0] * (last_start + last_len)
+        k = 0
+        for start, n in e.spans[0]:
+            for j in range(n):
+                row[start - 1 + j] = float(values[k + j])
+            k += n
+        rows.append(row)
+    return rows
 
 
 def shifted_tensor(rows: Sequence[Sequence[float]], loss_mask: torch.Tensor) -> torch.Tensor:
