@@ -683,6 +683,55 @@ def test_a_domain_too_small_for_its_share_fails_before_any_job(monkeypatch, tmp_
     assert client.created == []
 
 
+@pytest.mark.parametrize(
+    ("training", "message"),
+    [
+        ({"ep_size": 1}, None),
+        ({}, None),
+        ({"ep_size": 8, "model_options": {"lm_head": {"cross_entropy": False}}}, None),
+        ({"ep_size": 8, "prime_rl": {"fused_cross_entropy": False}}, None),
+        ({"ep_size": 8}, "set training_config.model_options.lm_head.cross_entropy=false"),
+        ({"ep_size": 8, "model_options": {"lm_head": {"cross_entropy": "liger"}}}, "cross_entropy=false"),
+        (
+            {"ep_size": 8, "model_options": {"lm_head": {"cross_entropy": False}}, "prime_rl": {"fused_cross_entropy": True}},
+            "disagree",
+        ),
+    ],
+)
+def test_per_token_logprob_errors(training, message):
+    errors = runner.per_token_logprob_errors(training)
+    if message is None:
+        assert errors == []
+    else:
+        assert len(errors) == 1 and message in errors[0]
+
+
+def test_an_expert_parallel_student_with_the_fused_head_fails_before_any_job(monkeypatch, tmp_path):
+    client = _RoutingClient()
+    _patch_runner(monkeypatch, client)
+    path = tmp_path / "student.json"
+    model = _MultiConfig().student
+    path.write_text(
+        json.dumps(
+            {
+                "hardware": "H200",
+                "sub_job_configs": [
+                    {
+                        "job_type": "training",
+                        "model_name": model,
+                        "training_config": {"n_gpus": 8, "ep_size": 8, "max_seq_len": 4096, "optimizer": {"lr": 1e-6}},
+                    },
+                    {"job_type": "sampling", "model_name": model, "inference_config": {"n_gpus": 1, "max_seq_len": 4096}},
+                ],
+            }
+        )
+    )
+
+    with pytest.raises(ValueError, match="cannot run the grpo loss: with ep_size 8"):
+        runner._train(_MultiConfig(job_config=str(path), log_path=str(tmp_path)), _two_domain_task())
+    assert client.created == []
+
+
 @pytest.fixture
 def restore_root_logging():
     root = logging.getLogger()

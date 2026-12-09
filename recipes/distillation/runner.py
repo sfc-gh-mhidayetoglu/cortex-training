@@ -322,6 +322,31 @@ def _judge_from_catalog(config: Config) -> dict:
     )
 
 
+def per_token_logprob_errors(training: dict) -> list[str]:
+    """Why a student's training sub-job cannot return the per-token log-probs ``grpo`` needs (empty when it can).
+
+    With ``ep_size`` > 1 the server runs the PrimeRL model, whose fused
+    cross-entropy head (``liger`` by default) returns only a scalar loss; the
+    first forward-backward then fails after the jobs have started.
+    """
+    ep_size = training.get("ep_size")
+    if not isinstance(ep_size, int) or isinstance(ep_size, bool) or ep_size <= 1:
+        return []
+    lm_head = ((training.get("model_options") or {}).get("lm_head") or {}).get("cross_entropy")
+    block = (training.get("prime_rl") or {}).get("fused_cross_entropy")
+    if lm_head is not None and block is not None and lm_head != block:
+        return [
+            f"model_options.lm_head.cross_entropy={lm_head!r} and prime_rl.fused_cross_entropy={block!r} "
+            "disagree; drop prime_rl.fused_cross_entropy"
+        ]
+    if (lm_head if lm_head is not None else block) is False:
+        return []
+    return [
+        f"with ep_size {ep_size}, the fused cross-entropy head returns no per-token log-probs; "
+        "set training_config.model_options.lm_head.cross_entropy=false"
+    ]
+
+
 def _check_student_body(body: dict, source: str) -> None:
     """A student body must hold exactly one training and one sampling sub-job of one model."""
     subs = [sub.get("job_type") for sub in body.get("sub_job_configs") or () if isinstance(sub, dict)]
@@ -774,6 +799,9 @@ def _train(config: Config, task: Task) -> None:
         raise ValueError(
             "the student job's parallelism does not fit its GPU count: " + "; ".join(topology)
         )
+    logprobs = per_token_logprob_errors(training)
+    if logprobs:
+        raise ValueError("the student's training sub-job cannot run the grpo loss: " + "; ".join(logprobs))
     peak_lr = float(getattr(config, "peak_lr", None) or (training.get("optimizer") or {}).get("lr"))
     # The student trains and samples the same model; a divergent window (possible
     # with a hand-written job_config=) would let admission pass a prompt the smaller
