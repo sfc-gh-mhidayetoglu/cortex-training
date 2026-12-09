@@ -333,6 +333,11 @@ class DomainBatcher:
             raise ValueError(f"pools {sorted(map(str, pools))} and weights {sorted(map(str, weights))} differ")
         self.quotas = domain_quotas(weights, questions_per_step)
         for domain, quota in self.quotas.items():
+            if quota == 0:
+                raise ValueError(
+                    f"domain {domain!r} gets 0 of {questions_per_step} questions per step; "
+                    "raise questions_per_step or its weight"
+                )
             if quota > len(pools[domain]):
                 raise ValueError(
                     f"domain {domain!r} has {len(pools[domain])} training questions, fewer than its "
@@ -347,8 +352,6 @@ class DomainBatcher:
     def next(self) -> list[Any]:
         batch: list[Any] = []
         for domain, quota in self.quotas.items():
-            if quota == 0:
-                continue
             pool = self.pools[domain]
             if self.cursors[domain] + quota > len(pool):
                 self.rng.shuffle(pool)

@@ -229,6 +229,8 @@ def test_multi_domain_batches_keep_each_domains_quota_and_interleave():
     assert any([d for d, _ in batch] != sorted(d for d, _ in batch) for batch in batches)
     with pytest.raises(ValueError, match="'a' has 5 training questions, fewer than its 6"):
         domains.DomainBatcher(pools, {"a": 3.0, "b": 1.0}, 8, random.Random(0))
+    with pytest.raises(ValueError, match="'a' gets 0 of 8 questions per step"):
+        domains.DomainBatcher(pools, {"a": 1.0, "b": 100.0}, 8, random.Random(0))
 
 
 # --- scoring by domain ------------------------------------------------------------
