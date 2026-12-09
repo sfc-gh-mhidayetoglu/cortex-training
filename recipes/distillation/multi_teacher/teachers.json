@@ -1,0 +1,7 @@
+{
+  "_comment": "One teacher per task domain for recipes.distillation.multi_teacher.train. The example splits wiki-search into one disjoint question slice per entry, in order, and routes each slice to its own teacher job; both use the same model here, so the run exercises the routing rather than different expertise. Each entry takes domain plus optional teacher (catalog model) or job_config (job file), job_id (attach), external_stage_path and tokenizer (weights on a stage), context, max_seq_len, gpus, and weight (share of each step's questions; default in proportion to each domain's training questions). Unset sizes fall back to the run's teacher_context=, teacher_max_seq_len= and teacher_gpus=.",
+  "teachers": [
+    {"domain": "wiki-a", "teacher": "Qwen/Qwen3.8-27B"},
+    {"domain": "wiki-b", "teacher": "Qwen/Qwen3.8-27B"}
+  ]
+}
